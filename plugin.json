@@ -8,40 +8,54 @@
   "description": "%plugin.description%",
   "version": "0.2.0",
   "winc": ">=0.3.1030",
-  "platforms": ["macos", "linux", "windows"],
-  "categories": ["ai"],
+  "platforms": [
+    "macos",
+    "linux",
+    "windows"
+  ],
+  "categories": [
+    "ai"
+  ],
   "permissions": [
     "file",
     "edit",
-    { "kind": "process", "command": "${plugin:dir}/.winc-bin/ghost-tab" },
-    { "kind": "process", "command": "${plugin:dir}/.winc-bin/ghost-tab.exe" }
+    {
+      "kind": "process",
+      "command": "${plugin:dir}/.winc-bin/ghost-tab"
+    },
+    {
+      "kind": "process",
+      "command": "${plugin:dir}/.winc-bin/ghost-tab.exe"
+    }
   ],
   "main": {
     "command": {
       "default": "${plugin:dir}/.winc-bin/ghost-tab",
       "windows": "${plugin:dir}/.winc-bin/ghost-tab.exe"
     },
-    "documents": ["*"],
+    "documents": [
+      "*"
+    ],
     "binaries": {
       "macos-arm64": {
         "url": "https://github.com/hyj0824/ghost-tab/releases/download/v0.2.0/ghost-tab-bin-0.2.0-macos-arm64.zip",
-        "sha256": "ff2c1dab687d3a6c78746136ce0b0336a4f01b842c2e72b7855bd631e7501b6d",
-        "size": 1854666
+        "sha256": "079b300f9be9b818f050a4cb456838f781e3dc5f790be8c4fd57fa93b9dd68eb",
+        "size": 1854468
       },
       "macos-x64": {
         "url": "https://github.com/hyj0824/ghost-tab/releases/download/v0.2.0/ghost-tab-bin-0.2.0-macos-x64.zip",
-        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-        "size": 1
+        "sha256": "cc7d8aebfef631ce9d805d43e2b9d32406818e9cd3a28dbde48ebf8178b66f90",
+        "size": 1890331
       },
       "linux-x64": {
         "url": "https://github.com/hyj0824/ghost-tab/releases/download/v0.2.0/ghost-tab-bin-0.2.0-linux-x64.zip",
-        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-        "size": 1
+        "sha256": "f8b6ceb85b3224840ab010614f2e257947bcb2f19e7c608f6961fb65c31c8ffe",
+        "size": 1927231
       },
       "windows-x64": {
         "url": "https://github.com/hyj0824/ghost-tab/releases/download/v0.2.0/ghost-tab-bin-0.2.0-windows-x64.zip",
-        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-        "size": 1
+        "sha256": "db8b495ce2f7829968780934f5620e2e525c1f6c5818055874b4f085aa4a4e1f",
+        "size": 1955874
       }
     }
   },
@@ -60,7 +74,12 @@
         "description": "%setting.provider.description%",
         "type": "choice",
         "default": "deepseek",
-        "options": ["deepseek", "codestral", "ollama", "custom"]
+        "options": [
+          "deepseek",
+          "codestral",
+          "ollama",
+          "custom"
+        ]
       },
       {
         "key": "apiKey",
@@ -70,7 +89,11 @@
         "placeholder": "%setting.apiKey.placeholder%",
         "when": {
           "settings": {
-            "provider": ["deepseek", "codestral", "custom"]
+            "provider": [
+              "deepseek",
+              "codestral",
+              "custom"
+            ]
           }
         }
       },
@@ -83,7 +106,10 @@
         "placeholder": "%setting.baseUrl.placeholder%",
         "when": {
           "settings": {
-            "provider": ["ollama", "custom"]
+            "provider": [
+              "ollama",
+              "custom"
+            ]
           }
         }
       },
@@ -112,7 +138,9 @@
         "max": 16384,
         "when": {
           "settings": {
-            "crossFileContext": [true]
+            "crossFileContext": [
+              true
+            ]
           }
         }
       },
