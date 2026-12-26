@@ -1,0 +1,22 @@
+[package]
+name = "ghost-tab-bench"
+version = "0.2.0"
+edition = "2021"
+publish = false
+description = "Offline and live evaluation benchmarks for GhostTab"
+
+[[bin]]
+name = "ghost-tab-bench"
+path = "src/bin/ghost-tab-bench.rs"
+
+[[bin]]
+name = "cceval-bench"
+path = "src/bin/cceval-bench.rs"
+
+[dependencies]
+ghost-tab = { path = "../.." }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+ropey = "1.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

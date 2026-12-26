@@ -1,0 +1,167 @@
+{
+  "$schema": "https://winc.si/schema/plugin.schema.json",
+  "manifestVersion": 1,
+  "type": "code",
+  "license": "MIT",
+  "id": "ghost-tab",
+  "name": "%plugin.name%",
+  "description": "%plugin.description%",
+  "version": "0.2.0",
+  "winc": ">=0.3.1030",
+  "categories": ["ai"],
+  "permissions": [
+    "file",
+    "edit",
+    { "kind": "process", "command": "${plugin:dir}/bin/ghost-tab" }
+  ],
+  "main": {
+    "command": "${plugin:dir}/bin/ghost-tab",
+    "documents": ["*"]
+  },
+  "contributes": {
+    "settings": [
+      {
+        "key": "enabled",
+        "title": "%setting.enabled.title%",
+        "description": "%setting.enabled.description%",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "provider",
+        "title": "%setting.provider.title%",
+        "description": "%setting.provider.description%",
+        "type": "choice",
+        "default": "deepseek",
+        "options": ["deepseek", "codestral", "ollama", "custom"]
+      },
+      {
+        "key": "apiKey",
+        "title": "%setting.apiKey.title%",
+        "description": "%setting.apiKey.description%",
+        "type": "secret",
+        "placeholder": "%setting.apiKey.placeholder%",
+        "when": {
+          "settings": {
+            "provider": ["deepseek", "codestral", "custom"]
+          }
+        }
+      },
+      {
+        "key": "baseUrl",
+        "title": "%setting.baseUrl.title%",
+        "description": "%setting.baseUrl.description%",
+        "type": "string",
+        "default": "",
+        "placeholder": "%setting.baseUrl.placeholder%",
+        "when": {
+          "settings": {
+            "provider": ["ollama", "custom"]
+          }
+        }
+      },
+      {
+        "key": "model",
+        "title": "%setting.model.title%",
+        "description": "%setting.model.description%",
+        "type": "string",
+        "default": "",
+        "placeholder": "%setting.model.placeholder%"
+      },
+      {
+        "key": "crossFileContext",
+        "title": "%setting.crossFileContext.title%",
+        "description": "%setting.crossFileContext.description%",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "crossFileChars",
+        "title": "%setting.crossFileChars.title%",
+        "description": "%setting.crossFileChars.description%",
+        "type": "number",
+        "default": 4096,
+        "min": 0,
+        "max": 16384,
+        "when": {
+          "settings": {
+            "crossFileContext": [true]
+          }
+        }
+      },
+      {
+        "key": "debounceMs",
+        "title": "%setting.debounceMs.title%",
+        "description": "%setting.debounceMs.description%",
+        "type": "number",
+        "default": 250,
+        "min": 50,
+        "max": 3000
+      },
+      {
+        "key": "maxTokens",
+        "title": "%setting.maxTokens.title%",
+        "description": "%setting.maxTokens.description%",
+        "type": "number",
+        "default": 128,
+        "min": 16,
+        "max": 1024
+      },
+      {
+        "key": "prefixChars",
+        "title": "%setting.prefixChars.title%",
+        "description": "%setting.prefixChars.description%",
+        "type": "number",
+        "default": 8192,
+        "min": 512,
+        "max": 32768
+      },
+      {
+        "key": "suffixChars",
+        "title": "%setting.suffixChars.title%",
+        "description": "%setting.suffixChars.description%",
+        "type": "number",
+        "default": 2048,
+        "min": 0,
+        "max": 16384
+      },
+      {
+        "key": "multiline",
+        "title": "%setting.multiline.title%",
+        "description": "%setting.multiline.description%",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "disabledLanguages",
+        "title": "%setting.disabledLanguages.title%",
+        "description": "%setting.disabledLanguages.description%",
+        "type": "string",
+        "default": "markdown,plaintext",
+        "placeholder": "markdown,plaintext"
+      }
+    ],
+    "buttons": [
+      {
+        "command": "main:ghost-tab.toggle",
+        "where": "statusBar",
+        "title": "%button.toggle.title%",
+        "icon": "icons/ghost-tab.svg"
+      }
+    ],
+    "keybindings": [
+      {
+        "key": "alt+\\",
+        "command": "main:ghost-tab.trigger"
+      },
+      {
+        "key": "alt+right",
+        "command": "main:ghost-tab.accept-word"
+      },
+      {
+        "key": "alt+shift+i",
+        "command": "main:ghost-tab.toggle"
+      }
+    ]
+  }
+}

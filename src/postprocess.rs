@@ -1,0 +1,577 @@
+use std::collections::{HashMap, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use crate::rpc::Position;
+
+pub const DEFAULT_MAX_GHOST_BYTES: usize = 16 * 1024;
+pub const DEFAULT_MAX_GHOST_LINES: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveGhost {
+    pub document: u64,
+    pub revision: u64,
+    pub position: Position,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GhostAdvance {
+    /// User typed a strict prefix of the active ghost text; keep the remaining suggestion.
+    MatchedRemaining(ActiveGhost),
+    /// User typed the entire active ghost text; suggestion is now complete.
+    Completed,
+    /// Edit did not match the ghost text prefix; clear active ghost.
+    Mismatch,
+}
+
+impl ActiveGhost {
+    /// Mirrors Winc's `Document::follow_ghost` so the plugin stays in sync with the editor
+    /// when the user types along an active suggestion.
+    pub fn follow_single_insert(
+        &self,
+        document: u64,
+        new_revision: u64,
+        insert_pos: Position,
+        inserted_raw: &str,
+    ) -> GhostAdvance {
+        if self.document != document || insert_pos != self.position || inserted_raw.is_empty() {
+            return GhostAdvance::Mismatch;
+        }
+        let inserted = normalize_lf(inserted_raw);
+        let Some(rest) = self.text.strip_prefix(&inserted) else {
+            return GhostAdvance::Mismatch;
+        };
+        if rest.is_empty() {
+            return GhostAdvance::Completed;
+        }
+        let new_pos = advance_position(insert_pos, &inserted);
+        GhostAdvance::MatchedRemaining(ActiveGhost {
+            document,
+            revision: new_revision,
+            position: new_pos,
+            text: rest.to_owned(),
+        })
+    }
+}
+
+pub fn advance_position(pos: Position, inserted_lf: &str) -> Position {
+    let mut line = pos.line;
+    let mut column = pos.column;
+    for ch in inserted_lf.chars() {
+        if ch == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    Position { line, column }
+}
+
+pub fn normalize_lf(text: &str) -> String {
+    if !text.contains('\r') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            chars.next_if_eq(&'\n');
+            out.push('\n');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Cleans raw FIM output before pushing to `winc/setGhostText`.
+pub fn clean_completion(
+    raw: &str,
+    suffix: &str,
+    single_line: bool,
+    max_bytes: usize,
+    max_lines: usize,
+) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+
+    let mut text = normalize_lf(raw);
+
+    // Strip any accidental FIM sentinel tokens some compatible servers leak.
+    for token in [
+        "<|endoftext|>",
+        "<|fim_end|>",
+        "<|fim_prefix|>",
+        "<|fim_suffix|>",
+        "<|fim_middle|>",
+        "<|file_sep|>",
+        "<|file_separator|>",
+        "<|eot_id|>",
+        "<EOT>",
+        "<｜fim▁end｜>",
+        "<｜end▁of▁sentence｜>",
+    ] {
+        if let Some(idx) = text.find(token) {
+            text.truncate(idx);
+        }
+    }
+
+    if single_line {
+        if let Some(nl) = text.find('\n') {
+            text.truncate(nl);
+        }
+    }
+
+    // Stop runaway repetitive lines (3+ identical consecutive non-empty lines).
+    text = truncate_line_repetitions(&text);
+
+    // Trim overlap against suffix start (both same-line closing tokens and duplicated next line).
+    text = trim_suffix_overlap(&text, suffix);
+
+    // Trim trailing blank lines on multi-line suggestions.
+    if text.contains('\n') {
+        while text.ends_with("\n\n") {
+            text.pop();
+        }
+        if text.ends_with('\n') && text.trim_end_matches('\n').contains('\n') {
+            text = text.trim_end_matches('\n').to_owned();
+        }
+    }
+
+    // Enforce Winc ghost text limits.
+    text = clamp_ghost_limits(&text, max_bytes, max_lines);
+
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// Cleans raw FIM output AND applies Tree-sitter syntax-aware multi-line truncation.
+pub fn clean_completion_with_syntax(
+    language: &str,
+    prefix: &str,
+    raw: &str,
+    suffix: &str,
+    single_line: bool,
+    max_bytes: usize,
+    max_lines: usize,
+) -> Option<String> {
+    let cleaned = clean_completion(raw, suffix, single_line, max_bytes, max_lines)?;
+    if single_line || !cleaned.contains('\n') {
+        return Some(cleaned);
+    }
+    let truncated = crate::syntax::truncate_syntax_aware(language, prefix, &cleaned, suffix);
+    if truncated.is_empty() {
+        None
+    } else {
+        Some(truncated)
+    }
+}
+
+fn truncate_line_repetitions(text: &str) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
+    if lines.len() < 4 {
+        return text.to_owned();
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    let mut repeat_count = 0usize;
+    let mut prev: Option<&str> = None;
+
+    for line in lines {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && prev == Some(trimmed) {
+            repeat_count += 1;
+            if repeat_count >= 3 {
+                break;
+            }
+        } else {
+            repeat_count = 0;
+            prev = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+        }
+        out.push(line);
+    }
+
+    out.join("\n")
+}
+
+fn trim_suffix_overlap(completion: &str, suffix: &str) -> String {
+    if completion.is_empty() || suffix.is_empty() {
+        return completion.to_owned();
+    }
+    let suffix_lf = normalize_lf(suffix);
+    let suffix_first_line = suffix_lf.split('\n').next().unwrap_or("");
+
+    // 1. Direct overlap between completion end and the start of suffix (up to 128 bytes).
+    let max_check = completion.len().min(suffix_lf.len()).min(128);
+    let mut best_overlap = 0usize;
+    for len in (1..=max_check).rev() {
+        if completion.is_char_boundary(completion.len() - len)
+            && suffix_lf.is_char_boundary(len)
+            && completion[completion.len() - len..] == suffix_lf[..len]
+        {
+            best_overlap = len;
+            break;
+        }
+    }
+    let mut trimmed = if best_overlap > 0 {
+        completion[..completion.len() - best_overlap].to_owned()
+    } else {
+        completion.to_owned()
+    };
+
+    // 2. If suffix starts with spaces/tabs before closing delimiters on the same line,
+    // also check overlap against `suffix_first_line.trim_start()` when single-line.
+    if best_overlap == 0 && !trimmed.contains('\n') {
+        let suffix_trimmed = suffix_first_line.trim_start();
+        if !suffix_trimmed.is_empty() && suffix_trimmed.len() < suffix_first_line.len() {
+            let max_c = trimmed.len().min(suffix_trimmed.len()).min(64);
+            for len in (1..=max_c).rev() {
+                if trimmed.is_char_boundary(trimmed.len() - len)
+                    && suffix_trimmed.is_char_boundary(len)
+                    && trimmed[trimmed.len() - len..] == suffix_trimmed[..len]
+                {
+                    trimmed.truncate(trimmed.len() - len);
+                    break;
+                }
+            }
+        }
+    }
+
+    // 3. Multi-line completion whose last non-empty line duplicates the first non-empty line of suffix.
+    if trimmed.contains('\n') {
+        let first_non_empty_suffix = suffix_lf.lines().find(|l| !l.trim().is_empty());
+        if let Some(next_line) = first_non_empty_suffix {
+            if let Some((head, last)) = trimmed.rsplit_once('\n') {
+                if !last.trim().is_empty() && last.trim() == next_line.trim() {
+                    trimmed = head.to_owned();
+                }
+            }
+        }
+    }
+
+    trimmed
+}
+
+fn clamp_ghost_limits(text: &str, max_bytes: usize, max_lines: usize) -> String {
+    let max_lines = max_lines.max(1);
+    let mut out = String::with_capacity(text.len().min(max_bytes));
+    let mut line_count = 1usize;
+
+    for ch in text.chars() {
+        if ch == '\n' {
+            if line_count >= max_lines {
+                break;
+            }
+            line_count += 1;
+        }
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+
+    out
+}
+
+/// Extracts the next word/chunk for partial acceptance (`Alt+Right`), returning `(accepted, remainder)`.
+pub fn take_next_word(text: &str) -> (&str, &str) {
+    if text.is_empty() {
+        return ("", "");
+    }
+    let mut chars = text.char_indices().peekable();
+    let Some((_, first)) = chars.next() else {
+        return ("", "");
+    };
+
+    // If starting with a newline, accept the newline plus any leading indentation on the next line.
+    if first == '\n' {
+        let mut end = first.len_utf8();
+        while let Some(&(idx, ch)) = chars.peek() {
+            if ch == ' ' || ch == '\t' {
+                end = idx + ch.len_utf8();
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        return text.split_at(end);
+    }
+
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut end = first.len_utf8();
+
+    if first == ' ' || first == '\t' {
+        // Consume leading spaces/tabs AND the immediately following word/symbol if on the same line.
+        while let Some(&(idx, ch)) = chars.peek() {
+            if ch == ' ' || ch == '\t' {
+                end = idx + ch.len_utf8();
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if let Some(&(idx, ch)) = chars.peek() {
+            if ch != '\n' {
+                let word_mode = is_word(ch);
+                end = idx + ch.len_utf8();
+                chars.next();
+                if word_mode {
+                    while let Some(&(i, c)) = chars.peek() {
+                        if is_word(c) {
+                            end = i + c.len_utf8();
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        return text.split_at(end);
+    }
+
+    if is_word(first) {
+        while let Some(&(idx, ch)) = chars.peek() {
+            if is_word(ch) {
+                end = idx + ch.len_utf8();
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        return text.split_at(end);
+    }
+
+    // Punctuation / operator cluster (excluding whitespace and newlines)
+    while let Some(&(idx, ch)) = chars.peek() {
+        if !is_word(ch) && !ch.is_whitespace() {
+            end = idx + ch.len_utf8();
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    text.split_at(end)
+}
+
+/// Small bounded LRU cache keyed by prefix tail + suffix head + mode.
+pub struct CompletionCache {
+    cap: usize,
+    entries: HashMap<u64, String>,
+    order: VecDeque<u64>,
+}
+
+impl CompletionCache {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    pub fn make_key(
+        provider: &str,
+        base_url: &str,
+        model: &str,
+        cross_header: &str,
+        prefix: &str,
+        suffix: &str,
+        single_line: bool,
+    ) -> u64 {
+        let mut h = DefaultHasher::new();
+        provider.hash(&mut h);
+        base_url.hash(&mut h);
+        model.hash(&mut h);
+        single_line.hash(&mut h);
+        cross_header.len().hash(&mut h);
+        cross_header.hash(&mut h);
+        tail_slice(prefix, 1024).hash(&mut h);
+        head_slice(suffix, 512).hash(&mut h);
+        h.finish()
+    }
+
+    pub fn get(&mut self, key: u64) -> Option<String> {
+        let val = self.entries.get(&key)?.clone();
+        if let Some(pos) = self.order.iter().position(|&k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key);
+        Some(val)
+    }
+
+    pub fn insert(&mut self, key: u64, value: String) {
+        if self.entries.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|&k| k == key) {
+                self.order.remove(pos);
+            }
+        } else if self.entries.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(key, value);
+        self.order.push_back(key);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+}
+
+fn tail_slice(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+fn head_slice(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trims_suffix_overlap_and_duplicate_next_line() {
+        assert_eq!(
+            clean_completion("foo(bar);", ");\n}", true, 16384, 64).as_deref(),
+            Some("foo(bar")
+        );
+        assert_eq!(
+            clean_completion("let a = 1;\nreturn a;", "\nreturn a;\n}", false, 16384, 64)
+                .as_deref(),
+            Some("let a = 1;")
+        );
+    }
+
+    #[test]
+    fn enforces_single_line_and_limits() {
+        assert_eq!(
+            clean_completion("first\nsecond\nthird", "", true, 16384, 64).as_deref(),
+            Some("first")
+        );
+        assert_eq!(
+            clean_completion("a\nb\nc\nd", "", false, 16384, 2).as_deref(),
+            Some("a\nb")
+        );
+    }
+
+    #[test]
+    fn active_ghost_follows_typed_prefix() {
+        let ghost = ActiveGhost {
+            document: 1,
+            revision: 5,
+            position: Position { line: 2, column: 4 },
+            text: "foo\n  bar".to_owned(),
+        };
+        let adv = ghost.follow_single_insert(1, 6, Position { line: 2, column: 4 }, "fo");
+        assert_eq!(
+            adv,
+            GhostAdvance::MatchedRemaining(ActiveGhost {
+                document: 1,
+                revision: 6,
+                position: Position { line: 2, column: 6 },
+                text: "o\n  bar".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn partial_accept_splits_words_cleanly() {
+        assert_eq!(take_next_word("hello_world(x)"), ("hello_world", "(x)"));
+        assert_eq!(take_next_word("  let x = 1"), ("  let", " x = 1"));
+        assert_eq!(take_next_word("\n    return 0;"), ("\n    ", "return 0;"));
+    }
+
+    #[test]
+    fn cache_evicts_oldest() {
+        let mut cache = CompletionCache::new(2);
+        cache.insert(1, "a".into());
+        cache.insert(2, "b".into());
+        assert_eq!(cache.get(1).as_deref(), Some("a"));
+        cache.insert(3, "c".into());
+        assert!(cache.get(2).is_none());
+        assert_eq!(cache.get(1).as_deref(), Some("a"));
+        assert_eq!(cache.get(3).as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn strips_extended_fim_sentinel_tokens() {
+        assert_eq!(
+            clean_completion("let x = 1;<|fim_middle|>garbage", "", true, 16384, 64).as_deref(),
+            Some("let x = 1;")
+        );
+        assert_eq!(
+            clean_completion("return ok<|eot_id|>", "", true, 16384, 64).as_deref(),
+            Some("return ok")
+        );
+        assert_eq!(
+            clean_completion("foo()<|file_separator|>bar", "", false, 16384, 64).as_deref(),
+            Some("foo()")
+        );
+        assert_eq!(
+            clean_completion("bar()<EOT>trailing", "", true, 16384, 64).as_deref(),
+            Some("bar()")
+        );
+    }
+
+    #[test]
+    fn cache_key_distinguishes_cross_header_and_provider_even_on_long_prefix() {
+        let long_prefix = "x".repeat(2048);
+        let k1 = CompletionCache::make_key(
+            "deepseek",
+            "https://api.deepseek.com/beta",
+            "deepseek-flash",
+            "// File: a.rs\nstruct A;\n",
+            &long_prefix,
+            "",
+            false,
+        );
+        let k2 = CompletionCache::make_key(
+            "deepseek",
+            "https://api.deepseek.com/beta",
+            "deepseek-flash",
+            "// File: a.rs\nstruct A { pub x: i32 }\n",
+            &long_prefix,
+            "",
+            false,
+        );
+        let k3 = CompletionCache::make_key(
+            "custom",
+            "http://localhost:8000/v1",
+            "deepseek-flash",
+            "// File: a.rs\nstruct A;\n",
+            &long_prefix,
+            "",
+            false,
+        );
+        assert_ne!(
+            k1, k2,
+            "updated cross-file header must invalidate cache key"
+        );
+        assert_ne!(k1, k3, "different provider/base_url must not collide");
+    }
+}

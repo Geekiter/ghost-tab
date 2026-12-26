@@ -1,0 +1,97 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Package (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bin_name: ghost-tab
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            bin_name: ghost-tab
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin_name: ghost-tab
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin_name: ghost-tab.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build ghost-tab (${{ matrix.target }})
+        run: cargo build --release --target ${{ matrix.target }} --bin ghost-tab
+
+      - name: Package plugin bundle (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME#v}"
+          STAGE="dist/ghost-tab-${TAG}-${{ matrix.target }}"
+          mkdir -p "${STAGE}/bin"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "${STAGE}/bin/${{ matrix.bin_name }}"
+          chmod +x "${STAGE}/bin/${{ matrix.bin_name }}"
+          cp plugin.json LICENSE README.md README.zh-CN.md CHANGELOG.md "${STAGE}/"
+          cp -r icons locales "${STAGE}/"
+          (cd "${STAGE}" && zip -r "../ghost-tab-${TAG}-${{ matrix.target }}.zip" .)
+          (cd dist && shasum -a 256 "ghost-tab-${TAG}-${{ matrix.target }}.zip" > "ghost-tab-${TAG}-${{ matrix.target }}.zip.sha256")
+
+      - name: Package plugin bundle (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME -replace '^v', ''
+          $stage = "dist/ghost-tab-$tag-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "$stage/bin" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$stage/bin/${{ matrix.bin_name }}"
+          Copy-Item plugin.json, LICENSE, README.md, README.zh-CN.md, CHANGELOG.md "$stage/"
+          Copy-Item -Recurse icons, locales "$stage/"
+          $zipPath = "dist/ghost-tab-$tag-${{ matrix.target }}.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLower()
+          "$hash  ghost-tab-$tag-${{ matrix.target }}.zip" | Out-File -Encoding ascii "$zipPath.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ghost-tab-${{ matrix.target }}
+          path: |
+            dist/*.zip
+            dist/*.sha256
+
+  publish-github-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.zip
+            dist/*.sha256

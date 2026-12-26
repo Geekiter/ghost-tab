@@ -1,0 +1,9 @@
+/target
+/bin
+/dist
+/.bench-cache
+.env
+.env.*
+*.zip
+*.sha256
+.DS_Store

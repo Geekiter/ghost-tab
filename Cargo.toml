@@ -1,0 +1,44 @@
+[workspace]
+members = [".", "tools/bench"]
+default-members = ["."]
+
+[package]
+name = "ghost-tab"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.82"
+description = "GhostTab: fast FIM ghost-text inline code completion for Winc editor with cross-file context and KV-cache optimization"
+license = "MIT"
+authors = ["Linpu Yu"]
+repository = "https://github.com/hyj0824/ghost-tab"
+homepage = "https://github.com/hyj0824/ghost-tab"
+readme = "README.md"
+keywords = ["winc", "fim", "code-completion", "ai", "plugin"]
+categories = ["development-tools::text-editors"]
+default-run = "ghost-tab"
+
+[[bin]]
+name = "ghost-tab"
+path = "src/main.rs"
+
+[dependencies]
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+ropey = "1.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+tree-sitter = "0.24"
+tree-sitter-javascript = "0.23"
+tree-sitter-python = "0.23"
+tree-sitter-rust = "0.23"
+tree-sitter-typescript = "0.23"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["net", "process"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
