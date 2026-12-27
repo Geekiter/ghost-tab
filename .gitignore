@@ -1,5 +1,6 @@
 /target
 /bin
+/.winc-bin
 /dist
 /.bench-cache
 .env

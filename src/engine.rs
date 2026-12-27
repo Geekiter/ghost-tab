@@ -11,6 +11,7 @@ use crate::config::PluginConfig;
 use crate::context::ContextEngine;
 use crate::document::{parse_changes, DocumentStore};
 use crate::fim::{FimClient, FimError, FimRequest, FimResponse, SessionStats};
+use crate::i18n::UiLocale;
 use crate::lsp_context::{
     find_lsp_query_symbol, format_display_path, parse_lsp_hover_text, parse_lsp_locations,
     to_lsp_position, LspDefinitionEntry, LspEncoding, LspServerInfo,
@@ -131,6 +132,7 @@ pub struct Engine {
     rpc: RpcSender,
     fim: FimClient,
     config: PluginConfig,
+    locale: UiLocale,
     runtime_paused: bool,
     should_exit: bool,
     ghost_supported: bool,
@@ -168,6 +170,7 @@ impl Engine {
             rpc,
             fim,
             config: PluginConfig::default(),
+            locale: UiLocale::En,
             runtime_paused: false,
             should_exit: false,
             ghost_supported: false,
@@ -239,51 +242,22 @@ impl Engine {
     }
 
     fn effective_api_key(&self) -> Option<String> {
-        if let Some(ref key) = self.secret_api_key {
-            let trimmed = key.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
-        }
-        for env_name in self.config.provider.env_var_names() {
-            if let Ok(env_key) = std::env::var(env_name) {
-                let trimmed = env_key.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_owned());
-                }
-            }
-        }
-        None
+        let key = self.secret_api_key.as_deref()?.trim();
+        (!key.is_empty()).then(|| key.to_owned())
     }
 
     fn is_auto_enabled(&self) -> bool {
-        self.config.enabled && !self.runtime_paused
+        !self.runtime_paused
     }
 
     fn format_stats_line(&self) -> String {
-        if self.stats.requests == 0 && self.stats.cache_served_local == 0 {
-            return format!(
-                "GhostTab ({} / {})\nClick to pause/resume · Alt+\\ trigger · Alt+Right accept word",
-                self.config.provider.as_str(),
-                self.config.effective_model()
-            );
-        }
-        let cache_str = match self.stats.cache_hit_ratio() {
-            Some(r) => format!("{:.0}% KV cache hit", r * 100.0),
-            None => "KV cache n/a".to_owned(),
-        };
-        let cost_suffix = match self.stats.estimated_usd(self.config.provider) {
-            Some(usd) => format!(" · ~${usd:.4}"),
-            None => String::new(),
-        };
-        format!(
-            "GhostTab ({} / {}) · {} reqs ({} local) · {}{}\nClick to pause/resume · Alt+\\ trigger · Alt+Right accept word",
+        self.locale.stats_tooltip(
             self.config.provider.as_str(),
             self.config.effective_model(),
             self.stats.requests,
             self.stats.cache_served_local,
-            cache_str,
-            cost_suffix,
+            self.stats.cache_hit_ratio(),
+            self.stats.estimated_usd(self.config.provider),
         )
     }
 
@@ -291,26 +265,28 @@ impl Engine {
         if !self.ghost_supported {
             self.rpc.set_status(
                 STATUS_ID,
-                Some("GhostTab: Upgrade Winc"),
-                Some("Ghost text requires Winc code plugin protocol revision >= 47."),
+                Some(self.locale.status_upgrade_text()),
+                Some(self.locale.status_upgrade_tooltip()),
             );
             return;
         }
         if !self.is_auto_enabled() {
+            let tip = self.locale.status_paused_tooltip();
             self.rpc.set_status(
                 STATUS_ID,
-                Some("GhostTab: Off"),
-                Some("GhostTab paused (click or Alt+Shift+I to enable)"),
+                Some(self.locale.status_paused_text()),
+                Some(&tip),
             );
             return;
         }
         let has_key =
             self.effective_api_key().is_some() || !self.config.provider.requires_api_key();
         if self.api_key_loaded && !has_key {
-            let env_hint = self.config.provider.env_var_names().join(" / ");
-            let tip = format!("Configure API Key in GhostTab settings or set {env_hint}");
-            self.rpc
-                .set_status(STATUS_ID, Some("GhostTab: No Key"), Some(&tip));
+            self.rpc.set_status(
+                STATUS_ID,
+                Some(self.locale.status_no_key_text()),
+                Some(self.locale.status_no_key_tooltip()),
+            );
             return;
         }
         if let Some(label) = state_label {
@@ -318,7 +294,7 @@ impl Engine {
             let tip = self
                 .last_error
                 .as_deref()
-                .unwrap_or("GhostTab (click to toggle)");
+                .unwrap_or(self.locale.status_fallback_tooltip());
             self.rpc.set_status(STATUS_ID, Some(&text), Some(tip));
             return;
         }
@@ -451,29 +427,12 @@ impl Engine {
             .and_then(|r| r.get("value"))
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
-        let key_src = if self
-            .secret_api_key
-            .as_deref()
-            .is_some_and(|k| !k.trim().is_empty())
-        {
-            "keychain".to_owned()
-        } else if let Some(env_name) =
-            self.config
-                .provider
-                .env_var_names()
-                .iter()
-                .copied()
-                .find(|name| {
-                    std::env::var(name)
-                        .ok()
-                        .is_some_and(|k| !k.trim().is_empty())
-                })
-        {
-            format!("env({env_name})")
+        let key_src = if self.effective_api_key().is_some() {
+            "keychain"
         } else if !self.config.provider.requires_api_key() {
-            "not-required".to_owned()
+            "not-required"
         } else {
-            "missing".to_owned()
+            "missing"
         };
         log_debug!("apiKey loaded: {key_src}");
         self.update_status(None);
@@ -709,8 +668,12 @@ impl Engine {
     }
 
     fn on_initialize(&mut self, params: &Value) {
+        if let Some(locale_tag) = params.get("locale").and_then(Value::as_str) {
+            self.locale = UiLocale::from_tag(locale_tag);
+        }
         if let Some(settings) = params.get("settings") {
             self.config = PluginConfig::from_settings(settings);
+            self.runtime_paused = !self.config.enabled;
         }
 
         let workspace_root = extract_workspace_root(params);
@@ -751,9 +714,7 @@ impl Engine {
         self.update_status(None);
 
         if !self.ghost_supported {
-            self.rpc.show_notice(
-                "GhostTab requires Winc with ghost text support (protocol revision >= 47).",
-            );
+            self.rpc.show_notice(self.locale.status_upgrade_tooltip());
         }
     }
 
@@ -769,6 +730,10 @@ impl Engine {
             if new_cfg.effective_model() != self.config.effective_model()
                 || new_cfg.provider != self.config.provider
                 || new_cfg.base_url != self.config.base_url
+                || new_cfg.context_size != self.config.context_size
+                || new_cfg.prefix_chars != self.config.prefix_chars
+                || new_cfg.suffix_chars != self.config.suffix_chars
+                || new_cfg.max_tokens != self.config.max_tokens
                 || new_cfg.cross_file_context != self.config.cross_file_context
                 || new_cfg.cross_file_chars != self.config.cross_file_chars
             {
@@ -776,6 +741,9 @@ impl Engine {
                 self.context.bump_epoch();
             }
             self.config = new_cfg;
+            if settings.get("enabled").and_then(Value::as_bool).is_some() {
+                self.runtime_paused = !self.config.enabled;
+            }
         }
         self.request_api_key();
         if !self.is_auto_enabled() {
@@ -1290,11 +1258,7 @@ impl Engine {
         let api_key = self.effective_api_key().unwrap_or_default();
         if api_key.is_empty() && self.config.provider.requires_api_key() {
             if trigger.manual {
-                let env_hint = self.config.provider.env_var_names().join(" / ");
-                let notice = format!(
-                    "{} API Key is not configured. Set it in GhostTab settings or {env_hint}.",
-                    self.config.provider.as_str()
-                );
+                let notice = self.locale.notice_no_key(self.config.provider.as_str());
                 self.rpc.show_notice(&notice);
             }
             self.update_status(None);
@@ -1516,7 +1480,7 @@ impl Engine {
                         let detail = err.detail();
                         log_warn!("error #{seq} ({}): {detail}", err.short_label());
                         self.last_error = Some(detail);
-                        self.update_status(Some(err.short_label()));
+                        self.update_status(Some(self.locale.error_label(&err)));
                     }
                 }
             }
@@ -2146,5 +2110,34 @@ mod tests {
             }
         }));
         assert!(engine.cache.get(42).is_none());
+    }
+
+    #[tokio::test]
+    async fn initializes_chinese_locale_and_toggle_always_resumes() {
+        let (mut engine, mut out_rx, _worker_rx) = make_engine();
+        engine.handle_message(json!({
+            "jsonrpc": "2.0",
+            "method": "winc/initialize",
+            "params": {
+                "locale": "zh-CN",
+                "capabilities": { "revision": 47 },
+                "settings": { "enabled": false, "provider": "ollama" }
+            }
+        }));
+        let init_msgs = drain_messages(&mut out_rx);
+        assert!(init_msgs
+            .iter()
+            .any(|m| m["method"] == "winc/setStatus" && m["params"]["text"] == "GhostTab: 已暂停"));
+
+        // Clicking status bar must resume even if legacy `enabled` started false.
+        engine.handle_message(json!({
+            "jsonrpc": "2.0",
+            "method": "winc/statusClicked",
+            "params": { "id": STATUS_ID }
+        }));
+        let resume_msgs = drain_messages(&mut out_rx);
+        assert!(resume_msgs
+            .iter()
+            .any(|m| m["method"] == "winc/setStatus" && m["params"]["text"] == "GhostTab"));
     }
 }

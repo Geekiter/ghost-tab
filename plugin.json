@@ -6,7 +6,7 @@
   "id": "hyj0824.ghost-tab",
   "name": "%plugin.name%",
   "description": "%plugin.description%",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "winc": ">=0.3.1030",
   "platforms": [
     "macos",
@@ -62,13 +62,6 @@
   "contributes": {
     "settings": [
       {
-        "key": "enabled",
-        "title": "%setting.enabled.title%",
-        "description": "%setting.enabled.description%",
-        "type": "boolean",
-        "default": true
-      },
-      {
         "key": "provider",
         "title": "%setting.provider.title%",
         "description": "%setting.provider.description%",
@@ -79,6 +72,12 @@
           "codestral",
           "ollama",
           "custom"
+        ],
+        "optionLabels": [
+          "%setting.provider.option.deepseek%",
+          "%setting.provider.option.codestral%",
+          "%setting.provider.option.ollama%",
+          "%setting.provider.option.custom%"
         ]
       },
       {
@@ -122,27 +121,28 @@
         "placeholder": "%setting.model.placeholder%"
       },
       {
-        "key": "crossFileContext",
-        "title": "%setting.crossFileContext.title%",
-        "description": "%setting.crossFileContext.description%",
-        "type": "boolean",
-        "default": true
+        "key": "contextSize",
+        "title": "%setting.contextSize.title%",
+        "description": "%setting.contextSize.description%",
+        "type": "choice",
+        "default": "balanced",
+        "options": [
+          "compact",
+          "balanced",
+          "large"
+        ],
+        "optionLabels": [
+          "%setting.contextSize.option.compact%",
+          "%setting.contextSize.option.balanced%",
+          "%setting.contextSize.option.large%"
+        ]
       },
       {
-        "key": "crossFileChars",
-        "title": "%setting.crossFileChars.title%",
-        "description": "%setting.crossFileChars.description%",
-        "type": "number",
-        "default": 4096,
-        "min": 0,
-        "max": 16384,
-        "when": {
-          "settings": {
-            "crossFileContext": [
-              true
-            ]
-          }
-        }
+        "key": "multiline",
+        "title": "%setting.multiline.title%",
+        "description": "%setting.multiline.description%",
+        "type": "boolean",
+        "default": true
       },
       {
         "key": "debounceMs",
@@ -151,41 +151,8 @@
         "type": "number",
         "default": 250,
         "min": 50,
-        "max": 3000
-      },
-      {
-        "key": "maxTokens",
-        "title": "%setting.maxTokens.title%",
-        "description": "%setting.maxTokens.description%",
-        "type": "number",
-        "default": 128,
-        "min": 16,
-        "max": 1024
-      },
-      {
-        "key": "prefixChars",
-        "title": "%setting.prefixChars.title%",
-        "description": "%setting.prefixChars.description%",
-        "type": "number",
-        "default": 8192,
-        "min": 512,
-        "max": 32768
-      },
-      {
-        "key": "suffixChars",
-        "title": "%setting.suffixChars.title%",
-        "description": "%setting.suffixChars.description%",
-        "type": "number",
-        "default": 2048,
-        "min": 0,
-        "max": 16384
-      },
-      {
-        "key": "multiline",
-        "title": "%setting.multiline.title%",
-        "description": "%setting.multiline.description%",
-        "type": "boolean",
-        "default": true
+        "max": 3000,
+        "integer": true
       },
       {
         "key": "disabledLanguages",

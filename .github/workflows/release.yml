@@ -14,7 +14,7 @@ env:
 
 jobs:
   build:
-    name: Package (${{ matrix.winc_target }})
+    name: Build Binary (${{ matrix.winc_target }})
     strategy:
       fail-fast: false
       matrix:
@@ -46,15 +46,13 @@ jobs:
       - name: Build ghost-tab (${{ matrix.target }})
         run: cargo build --release --target ${{ matrix.target }} --bin ghost-tab
 
-      - name: Package binary & plugin bundles (Unix)
+      - name: Package binary archive (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME#v}"
           mkdir -p dist
-
-          # 1. Binary-only zip for Winc `main.binaries` (executable directly at zip root)
           BIN_STAGE="dist/bin-stage-${{ matrix.winc_target }}"
           BIN_ZIP="ghost-tab-bin-${TAG}-${{ matrix.winc_target }}.zip"
           mkdir -p "${BIN_STAGE}"
@@ -63,26 +61,13 @@ jobs:
           (cd "${BIN_STAGE}" && zip -r "../${BIN_ZIP}" "${{ matrix.bin_name }}")
           (cd dist && shasum -a 256 "${BIN_ZIP}" > "${BIN_ZIP}.sha256")
 
-          # 2. Full plugin bundle zip for manual installation
-          STAGE="dist/ghost-tab-${TAG}-${{ matrix.target }}"
-          BUNDLE_ZIP="ghost-tab-${TAG}-${{ matrix.target }}.zip"
-          mkdir -p "${STAGE}/.winc-bin"
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "${STAGE}/.winc-bin/${{ matrix.bin_name }}"
-          chmod +x "${STAGE}/.winc-bin/${{ matrix.bin_name }}"
-          cp plugin.json LICENSE README.md README.zh-CN.md CHANGELOG.md "${STAGE}/"
-          cp -r icons locales "${STAGE}/"
-          (cd "${STAGE}" && zip -r "../${BUNDLE_ZIP}" .)
-          (cd dist && shasum -a 256 "${BUNDLE_ZIP}" > "${BUNDLE_ZIP}.sha256")
-
-      - name: Package binary & plugin bundles (Windows)
+      - name: Package binary archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $tag = $env:GITHUB_REF_NAME -replace '^v', ''
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
-
-          # 1. Binary-only zip for Winc `main.binaries` (executable directly at zip root)
           $binStage = "dist/bin-stage-${{ matrix.winc_target }}"
           $binZipName = "ghost-tab-bin-$tag-${{ matrix.winc_target }}.zip"
           $binZipPath = "dist/$binZipName"
@@ -92,24 +77,12 @@ jobs:
           $binHash = (Get-FileHash -Algorithm SHA256 $binZipPath).Hash.ToLower()
           "$binHash  $binZipName" | Out-File -Encoding ascii "$binZipPath.sha256"
 
-          # 2. Full plugin bundle zip for manual installation
-          $stage = "dist/ghost-tab-$tag-${{ matrix.target }}"
-          $bundleZipName = "ghost-tab-$tag-${{ matrix.target }}.zip"
-          $bundleZipPath = "dist/$bundleZipName"
-          New-Item -ItemType Directory -Force -Path "$stage/.winc-bin" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$stage/.winc-bin/${{ matrix.bin_name }}"
-          Copy-Item plugin.json, LICENSE, README.md, README.zh-CN.md, CHANGELOG.md "$stage/"
-          Copy-Item -Recurse icons, locales "$stage/"
-          Get-ChildItem -Force -Path $stage | Compress-Archive -DestinationPath $bundleZipPath -Force
-          $bundleHash = (Get-FileHash -Algorithm SHA256 $bundleZipPath).Hash.ToLower()
-          "$bundleHash  $bundleZipName" | Out-File -Encoding ascii "$bundleZipPath.sha256"
-
       - uses: actions/upload-artifact@v4
         with:
-          name: ghost-tab-${{ matrix.winc_target }}
+          name: ghost-tab-bin-${{ matrix.winc_target }}
           path: |
-            dist/*.zip
-            dist/*.sha256
+            dist/ghost-tab-bin-*.zip
+            dist/ghost-tab-bin-*.zip.sha256
 
   publish-github-release:
     name: Publish GitHub Release & Sync plugin.json
@@ -127,14 +100,6 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-
-      - name: Upload release archives to GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: |
-            dist/*.zip
-            dist/*.sha256
 
       - name: Update main.binaries in plugin.json
         env:
@@ -174,6 +139,41 @@ jobs:
               encoding="utf-8",
           )
           PY
+
+      - name: Assemble full plugin bundles with synced plugin.json
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VER="${TAG#v}"
+          declare -A TARGET_MAP=(
+            ["macos-arm64"]="aarch64-apple-darwin:ghost-tab"
+            ["macos-x64"]="x86_64-apple-darwin:ghost-tab"
+            ["linux-x64"]="x86_64-unknown-linux-gnu:ghost-tab"
+            ["windows-x64"]="x86_64-pc-windows-msvc:ghost-tab.exe"
+          )
+          for winc_target in macos-arm64 macos-x64 linux-x64 windows-x64; do
+            IFS=':' read -r rust_target bin_name <<< "${TARGET_MAP[$winc_target]}"
+            stage="dist/bundle-${rust_target}"
+            bundle_zip="ghost-tab-${VER}-${rust_target}.zip"
+            mkdir -p "${stage}/.winc-bin"
+            unzip -q -o "dist/ghost-tab-bin-${VER}-${winc_target}.zip" -d "${stage}/.winc-bin"
+            if [[ "${bin_name}" != *.exe ]]; then
+              chmod +x "${stage}/.winc-bin/${bin_name}"
+            fi
+            cp plugin.json LICENSE README.md README.zh-CN.md CHANGELOG.md "${stage}/"
+            cp -r icons locales "${stage}/"
+            (cd "${stage}" && zip -q -r "../${bundle_zip}" .)
+            (cd dist && sha256sum "${bundle_zip}" > "${bundle_zip}.sha256")
+          done
+
+      - name: Upload release archives to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.zip
+            dist/*.sha256
 
       - name: Commit & push updated plugin.json to main
         run: |

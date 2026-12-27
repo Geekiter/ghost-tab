@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1
+
+- Simplified plugin settings from 13 raw knobs to 8 concise controls: removed redundant `enabled` and internal char/token sliders, added localized `optionLabels`, and introduced a 3-tier `contextSize` preset (`compact` / `balanced` / `large`).
+- Added runtime status bar, tooltip, and notice localization (`src/i18n.rs`, `zh-CN` / `en-US`) driven by Winc's `winc/initialize` `locale`, with macOS `Option` shortcut labels.
+- Unified pause/resume toggling cleanly on the status bar button / `Alt+Shift+I` (fixing conflict with legacy `enabled: false`).
+- Removed main-plugin API key environment-variable fallbacks so credentials strictly come from Winc's system keychain (`winc/getSecret`).
+- Updated `.gitignore` (`/.winc-bin`), README installation docs (Install from Git + `.winc-bin` local dev setup), and `release.yml` so full offline bundles include synced `main.binaries` checksums.
+
 ## 0.2.0
 
 ### Highlights

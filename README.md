@@ -25,26 +25,39 @@ Fast, lightweight Fill-in-the-Middle (FIM) ghost-text inline code completion for
 
 ## Providers & Configuration
 
-| Provider | Default Endpoint | Default Model | API Key Env Fallback |
-| --- | --- | --- | --- |
-| `deepseek` *(default)* | `https://api.deepseek.com/beta/completions` | `deepseek-flash` | `DEEPSEEK_API_KEY` |
-| `codestral` | `https://api.mistral.ai/v1/fim/completions` | `codestral-latest` | `MISTRAL_API_KEY`, `CODESTRAL_API_KEY` |
-| `ollama` | `http://localhost:11434/api/generate` | `qwen2.5-coder:7b` | *(not required)* |
-| `custom` | User-specified OpenAI-compatible or `/api/generate` URL | User-specified | `GHOST_TAB_API_KEY`, `DEEPSEEK_API_KEY`, `MISTRAL_API_KEY` |
+| Provider | Default Endpoint | Default Model |
+| --- | --- | --- |
+| `deepseek` *(default)* | `https://api.deepseek.com/beta/completions` | `deepseek-flash` |
+| `codestral` | `https://api.mistral.ai/v1/fim/completions` | `codestral-latest` |
+| `ollama` | `http://localhost:11434/api/generate` | `qwen2.5-coder:7b` |
+| `custom` | User-specified OpenAI-compatible or `/api/generate` URL | User-specified |
 
-API keys configured in Winc settings are stored in your system keychain via `winc/getSecret`.
+API keys are configured in Winc plugin settings and stored in your system keychain via `winc/getSecret`.
 
-## Build & Load
+## Install
+
+### Install from Git (Recommended)
+
+In Winc (`>= 0.4.1-nightly.1`):
+
+1. Open **Settings → Plugins → Add Plugin → Install from Git** and enter:
+   ```text
+   https://github.com/hyj0824/ghost-tab
+   ```
+2. Approve the requested permissions (`file`, `edit`, and `.winc-bin/ghost-tab`). Winc automatically downloads and verifies the prebuilt binary for your platform.
+3. Enter your API Key in GhostTab settings (or switch **Provider** to **Ollama (Local)** for offline use).
+
+### Build & Load Locally (Development)
 
 ```bash
 cargo build --release
-mkdir -p bin
-cp target/release/ghost-tab bin/ghost-tab
+mkdir -p .winc-bin
+cp target/release/ghost-tab .winc-bin/ghost-tab
 ```
 
-*(On Windows, copy `target/release/ghost-tab.exe` to `bin/ghost-tab.exe`.)*
+*(On Windows, copy `target/release/ghost-tab.exe` to `.winc-bin/ghost-tab.exe`.)*
 
-In Winc: **Settings → Plugins → Add Plugin → Load Development Plugin**, select this directory, approve `file`, `edit`, and process permissions, and enter your API Key (or switch `provider` to `ollama` for local offline use).
+Then in Winc: **Settings → Plugins → Add Plugin → Load Development Plugin** and select this directory.
 
 ## Privacy & Security
 
@@ -84,6 +97,7 @@ src/
 ├── syntax.rs          # Tree-sitter RootPath, AST definition/skeleton extraction, truncation
 ├── fim.rs             # Streaming SSE & Ollama NDJSON FIM client + session usage stats
 ├── postprocess.rs     # Sentinel stripping, suffix overlap trimming, partial accept, LRU cache
+├── i18n.rs            # Runtime status bar & notice localization (en / zh)
 ├── language.rs        # Shared language compatibility, extension inference, sensitive path filter
 ├── logging.rs         # GHOST_TAB_LOG leveled stderr macros
 └── rpc.rs             # Content-Length framed JSON-RPC transport

@@ -173,15 +173,15 @@ async fn main() {
         if !provider.requires_api_key() {
             Some(String::new())
         } else {
-            let found = provider
-                .env_var_names()
+            let env_vars = bench_env_var_names(provider);
+            let found = env_vars
                 .iter()
                 .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()));
             Some(found.unwrap_or_else(|| {
                 panic!(
                     "--live with provider={} requires one of env vars: {:?}",
                     provider.as_str(),
-                    provider.env_var_names()
+                    env_vars
                 )
             }))
         }
@@ -899,4 +899,13 @@ async fn eval_live_returning(
     }
     m.id_f1_sum += id_f1;
     pred
+}
+
+fn bench_env_var_names(provider: FimProvider) -> &'static [&'static str] {
+    match provider {
+        FimProvider::DeepSeek => &["DEEPSEEK_API_KEY"],
+        FimProvider::Codestral => &["MISTRAL_API_KEY", "CODESTRAL_API_KEY"],
+        FimProvider::Ollama => &[],
+        FimProvider::Custom => &["GHOST_TAB_API_KEY", "DEEPSEEK_API_KEY", "MISTRAL_API_KEY"],
+    }
 }

@@ -56,13 +56,31 @@ impl FimProvider {
             Self::Custom => DEEPSEEK_BETA_URL,
         }
     }
+}
 
-    pub fn env_var_names(self) -> &'static [&'static str] {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContextSize {
+    Compact,
+    #[default]
+    Balanced,
+    Large,
+}
+
+impl ContextSize {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "compact" => Self::Compact,
+            "large" => Self::Large,
+            _ => Self::Balanced,
+        }
+    }
+
+    /// Returns `(prefix_chars, suffix_chars, cross_file_chars, max_tokens)` for this preset.
+    pub fn budgets(self) -> (usize, usize, usize, u32) {
         match self {
-            Self::DeepSeek => &["DEEPSEEK_API_KEY"],
-            Self::Codestral => &["MISTRAL_API_KEY", "CODESTRAL_API_KEY"],
-            Self::Ollama => &[],
-            Self::Custom => &["GHOST_TAB_API_KEY", "DEEPSEEK_API_KEY", "MISTRAL_API_KEY"],
+            Self::Compact => (3072, 768, 1536, 96),
+            Self::Balanced => (8192, 2048, 4096, 128),
+            Self::Large => (16384, 4096, 8192, 256),
         }
     }
 }
@@ -73,6 +91,7 @@ pub struct PluginConfig {
     pub provider: FimProvider,
     pub base_url: String,
     pub model_override: String,
+    pub context_size: ContextSize,
     pub debounce_ms: u64,
     pub max_tokens: u32,
     pub prefix_chars: usize,
@@ -85,17 +104,20 @@ pub struct PluginConfig {
 
 impl Default for PluginConfig {
     fn default() -> Self {
+        let context_size = ContextSize::Balanced;
+        let (prefix_chars, suffix_chars, cross_file_chars, max_tokens) = context_size.budgets();
         Self {
             enabled: true,
             provider: FimProvider::DeepSeek,
             base_url: String::new(),
             model_override: String::new(),
+            context_size,
             debounce_ms: 250,
-            max_tokens: 128,
-            prefix_chars: 8192,
-            suffix_chars: 2048,
+            max_tokens,
+            prefix_chars,
+            suffix_chars,
             cross_file_context: true,
-            cross_file_chars: 4096,
+            cross_file_chars,
             multiline: true,
             disabled_languages: vec!["markdown".to_owned(), "plaintext".to_owned()],
         }
@@ -122,6 +144,14 @@ impl PluginConfig {
         }
         if let Some(v) = obj.get("model").and_then(Value::as_str) {
             cfg.model_override = v.trim().to_owned();
+        }
+        if let Some(v) = obj.get("contextSize").and_then(Value::as_str) {
+            cfg.context_size = ContextSize::parse(v);
+            let (prefix, suffix, cross_file, max_tokens) = cfg.context_size.budgets();
+            cfg.prefix_chars = prefix;
+            cfg.suffix_chars = suffix;
+            cfg.cross_file_chars = cross_file;
+            cfg.max_tokens = max_tokens;
         }
         if let Some(v) = obj.get("debounceMs").and_then(Value::as_u64) {
             cfg.debounce_ms = v.clamp(50, 3000);
@@ -242,5 +272,24 @@ mod tests {
         assert_eq!(ollama.effective_model(), "qwen2.5-coder:7b");
         assert_eq!(ollama.effective_base_url(), OLLAMA_DEFAULT_URL);
         assert!(!ollama.provider.requires_api_key());
+    }
+
+    #[test]
+    fn applies_context_size_presets_and_allows_explicit_overrides() {
+        let compact = PluginConfig::from_settings(&json!({ "contextSize": "compact" }));
+        assert_eq!(compact.context_size, ContextSize::Compact);
+        assert_eq!(compact.prefix_chars, 3072);
+        assert_eq!(compact.suffix_chars, 768);
+        assert_eq!(compact.cross_file_chars, 1536);
+        assert_eq!(compact.max_tokens, 96);
+
+        let large = PluginConfig::from_settings(&json!({
+            "contextSize": "large",
+            "maxTokens": 192
+        }));
+        assert_eq!(large.context_size, ContextSize::Large);
+        assert_eq!(large.prefix_chars, 16384);
+        assert_eq!(large.cross_file_chars, 8192);
+        assert_eq!(large.max_tokens, 192);
     }
 }

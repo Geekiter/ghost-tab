@@ -24,26 +24,39 @@
 
 ## 服务商与配置
 
-| 服务商（`provider`） | 默认接口地址 | 默认模型 | API Key 环境变量回退 |
-| --- | --- | --- | --- |
-| `deepseek`（默认） | `https://api.deepseek.com/beta/completions` | `deepseek-flash` | `DEEPSEEK_API_KEY` |
-| `codestral` | `https://api.mistral.ai/v1/fim/completions` | `codestral-latest` | `MISTRAL_API_KEY`、`CODESTRAL_API_KEY` |
-| `ollama` | `http://localhost:11434/api/generate` | `qwen2.5-coder:7b` | *(无需密钥)* |
-| `custom` | 自定义 OpenAI 兼容或 `/api/generate` 地址 | 自定义模型名 | `GHOST_TAB_API_KEY`、`DEEPSEEK_API_KEY`、`MISTRAL_API_KEY` |
+| 服务商（`provider`） | 默认接口地址 | 默认模型 |
+| --- | --- | --- |
+| `deepseek`（默认） | `https://api.deepseek.com/beta/completions` | `deepseek-flash` |
+| `codestral` | `https://api.mistral.ai/v1/fim/completions` | `codestral-latest` |
+| `ollama` | `http://localhost:11434/api/generate` | `qwen2.5-coder:7b` |
+| `custom` | 自定义 OpenAI 兼容或 `/api/generate` 地址 | 自定义模型名 |
 
-在 Winc 设置中填写的 API Key 会通过 `winc/getSecret` 安全保存在系统钥匙串中。
+API Key 统一在 Winc 插件设置中填写，并通过 `winc/getSecret` 安全保存在系统钥匙串中。
 
-## 本地构建与加载
+## 安装
+
+### 从 Git 安装（推荐）
+
+在 Winc（`>= 0.4.1-nightly.1`）中：
+
+1. 打开 **设置 → 插件 → 添加插件 → 从 Git 安装**，输入：
+   ```text
+   https://github.com/hyj0824/ghost-tab
+   ```
+2. 批准所需权限（`file`、`edit` 与 `.winc-bin/ghost-tab`），Winc 会自动下载并校验对应平台的预编译程序。
+3. 在插件设置中填入 API Key（或将 **服务商** 切换为 **Ollama（本地）** 离线使用）。
+
+### 本地构建与开发加载
 
 ```bash
 cargo build --release
-mkdir -p bin
-cp target/release/ghost-tab bin/ghost-tab
+mkdir -p .winc-bin
+cp target/release/ghost-tab .winc-bin/ghost-tab
 ```
 
-*（Windows 下请复制 `target/release/ghost-tab.exe` 到 `bin/ghost-tab.exe`。）*
+*（Windows 下请复制 `target/release/ghost-tab.exe` 到 `.winc-bin/ghost-tab.exe`。）*
 
-在 Winc 中打开 **设置 → 插件 → 添加插件 → 加载开发插件**，选择本目录并批准 `file`、`edit` 与进程权限，填入 API Key（或将 `provider` 切换为 `ollama` 本地离线运行）即可使用。
+然后在 Winc 中打开 **设置 → 插件 → 添加插件 → 加载开发插件**，选择本目录即可。
 
 ## 隐私与安全说明
 
@@ -83,6 +96,7 @@ src/
 ├── syntax.rs          # Tree-sitter RootPath、AST 定义/骨架压缩、语法感知截断
 ├── fim.rs             # SSE 与 Ollama NDJSON 流式客户端及会话统计
 ├── postprocess.rs     # FIM 特殊 token 清洗、后缀去重、逐词接受、LRU 缓存
+├── i18n.rs            # 运行时状态栏与提示多语言（中/英）
 ├── language.rs        # 统一语言兼容表、扩展名推断与敏感路径过滤
 ├── logging.rs         # 基于 GHOST_TAB_LOG 的分级日志宏
 └── rpc.rs             # Content-Length 帧封装 JSON-RPC 传输层

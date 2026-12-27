@@ -214,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "ghost-tab"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "futures-util",
  "reqwest",
@@ -231,7 +231,7 @@ dependencies = [
 
 [[package]]
 name = "ghost-tab-bench"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ghost-tab",
  "reqwest",
