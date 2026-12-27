@@ -21,7 +21,7 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --all-targets -- -D warnings
 
   test-and-build:
     name: Test & Release Build (${{ matrix.os }})
@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Run workspace tests
-        run: cargo test --workspace
+      - name: Run tests
+        run: cargo test
       - name: Build release plugin binary
         run: cargo build --release

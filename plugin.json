@@ -6,8 +6,8 @@
   "id": "hyj0824.ghost-tab",
   "name": "%plugin.name%",
   "description": "%plugin.description%",
-  "version": "0.2.1",
-  "winc": ">=0.3.1030",
+  "version": "0.3.0",
+  "winc": ">=0.4.0",
   "platforms": [
     "macos",
     "linux",
@@ -163,22 +163,10 @@
         "placeholder": "markdown,plaintext"
       }
     ],
-    "buttons": [
-      {
-        "command": "main:hyj0824.ghost-tab.toggle",
-        "where": "statusBar",
-        "title": "%button.toggle.title%",
-        "icon": "icons/ghost-tab.svg"
-      }
-    ],
     "keybindings": [
       {
         "key": "alt+\\",
         "command": "main:hyj0824.ghost-tab.trigger"
-      },
-      {
-        "key": "alt+right",
-        "command": "main:hyj0824.ghost-tab.accept-word"
       },
       {
         "key": "alt+shift+i",

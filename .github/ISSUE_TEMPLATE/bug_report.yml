@@ -1,0 +1,45 @@
+name: Bug Report
+description: Report a bug or unexpected completion behavior in GhostTab
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear, concise description of the issue and what you expected instead.
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Environment
+      description: OS, architecture, Winc version, and GhostTab version.
+      placeholder: "macOS arm64 / Winc 0.4.1 / GhostTab 0.3.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Provider
+      options:
+        - deepseek
+        - codestral
+        - ollama
+        - custom
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Type ...
+        3. Observe ...
+  - type: textarea
+    id: logs
+    attributes:
+      label: Debug logs (optional, please redact secrets)
+      description: Run `GHOST_TAB_LOG=debug winc .` and paste relevant `[ghost-tab]` stderr lines.
+      render: text
