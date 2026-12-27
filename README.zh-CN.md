@@ -1,127 +1,119 @@
-# GhostTab 幽灵补全
+<p align="center">
+  <img src="./icons/ghost-tab.svg" width="52" height="52" alt="GhostTab 图标" />
+</p>
 
-[![CI](https://github.com/hyj0824/ghost-tab/actions/workflows/ci.yml/badge.svg)](https://github.com/hyj0824/ghost-tab/actions/workflows/ci.yml)
+<h1 align="center">GhostTab 幽灵补全</h1>
 
-面向 [Winc](https://github.com/DEEIX-AI/Winc) 的高速、轻量 FIM（Fill-in-the-Middle）行内幽灵补全插件，内置多服务商 FIM 接入、跨文件 LSP/AST/BM25 上下文引擎与 KV Cache 优先的省费设计。
+<p align="center">
+  面向 <a href="https://github.com/DEEIX-AI/Winc">Winc</a>（<code>&gt;= 0.4.0</code>）的高速、轻量 FIM（Fill-in-the-Middle）行内幽灵代码补全插件。
+</p>
 
-[English](./README.md) · [更新日志](./CHANGELOG.md) · [贡献指南](./CONTRIBUTING.md)
+<p align="center">
+  <a href="https://github.com/hyj0824/ghost-tab/actions/workflows/ci.yml"><img src="https://github.com/hyj0824/ghost-tab/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+</p>
+
+<p align="center">
+  <a href="./README.md">English</a> · <a href="./CHANGELOG.md">更新日志</a> · <a href="./CONTRIBUTING.md">贡献指南</a>
+</p>
 
 ## 核心特性
 
-- **原生幽灵文本**：基于 Winc `winc/setGhostText`（协议版本 `>= 47`），支持单行/多行虚拟行、`Tab` 一键接受、`Esc` 取消与边打字边保留（Prefix-Eating）。
-- **多服务商开箱即用**：内置 **DeepSeek FIM Beta**、**Mistral Codestral**、**本地 Ollama**，并兼容任意 OpenAI 风格 FIM 接口（`custom`）。
-- **四阶段跨文件上下文引擎**：
-  - **Winc 原生 LSP 精确定义**：在输入防抖窗口内异步并行调用 `winc/lspRequest`（`textDocument/typeDefinition`、`textDocument/definition` 及 `textDocument/hover` 自动回退），零额外延迟拿回精确类型与函数签名。
-  - **Tree-sitter AST 作用域与大类骨架压缩**：内置 Rust / Python / TypeScript(TSX) / JavaScript(JSX) 语法树解析，按目标文件自身语言解析定义，支持 RootPath 外层签名提取、超大类/impl 骨架压缩及**语法感知多行截断**。
-  - **预算分区混合检索（LSP/AST 定义 + Okapi BM25）**：45% 字符预算保留给精准符号定义，55% 给 IDF 加权 Okapi BM25 跨文件窗口，结合安全边界受控的本地导入追踪与最近跨文件编辑记忆。
-- **KV Cache 优先的省费设计**：
-  - **Epoch-Pinned 跨文件前缀固化** + **32 行块边界对齐**，让连续输入严格只追加末尾，最大化命中 DeepSeek 便宜 50 倍的 KV Context Cache（命中 `$0.006/1M` vs 未命中 `$0.30/1M`）。
-  - 行中单行补全自动将 `max_tokens` 限制在 `48` 以内、流式有界排空保住尾部 `usage` 与 HTTP keep-alive、感知跨文件上下文的本地 LRU 缓存，并在状态栏悬停提示实时展示缓存命中率与预估费用。
-- **快捷交互**（macOS 上 `Alt` 对应 `Option` 键）：
-  - `Alt+\` — 立即手动强制触发补全（绕过 `disabledLanguages` 与本地缓存）
-  - `Alt+Right` — 逐词/逐段接受建议
-  - `Alt+Shift+I` 或点击状态栏图标 — 一键暂停/恢复自动补全
+- **多服务商与离线本地运行**：内置支持 **DeepSeek FIM**、**Mistral Codestral**、**Ollama（本地）** 以及任意 OpenAI 兼容 FIM 接口。
+- **跨文件上下文与 KV Cache 优化**：结合 Winc 原生 LSP 精确定义（`typeDefinition` / `definition` / `hover`）、已打开标签页与工作区本地导入，配合前缀固化与 32 行对齐，让连续打字快速响应并最大化命中服务端 KV 缓存。
+- **隐私优先**：API Key 由系统钥匙串管理（`winc/getSecret`），全链路自动拦截敏感文件，并支持项目级 `.ghosttabignore` 自定义规则。
 
-## 服务商与配置
+## 安装与配置
 
-| 服务商（`provider`） | 默认接口地址 | 默认模型 |
-| --- | --- | --- |
-| `deepseek`（默认） | `https://api.deepseek.com/beta/completions` | `deepseek-flash` |
-| `codestral` | `https://api.mistral.ai/v1/fim/completions` | `codestral-latest` |
-| `ollama` | `http://localhost:11434/api/generate` | `qwen2.5-coder:7b` |
-| `custom` | 自定义 OpenAI 兼容或 `/api/generate` 地址 | 自定义模型名 |
+在 Winc（`>= 0.4.0`）中：
 
-API Key 统一在 Winc 插件设置中填写，并通过 `winc/getSecret` 安全保存在系统钥匙串中。
-
-## 安装
-
-### 从 Git 安装（推荐）
-
-在 Winc（`>= 0.4.1-nightly.1`）中：
-
-1. 打开 **设置 → 插件 → 添加插件 → 从 Git 安装**，输入：
-   ```text
-   https://github.com/hyj0824/ghost-tab
-   ```
+1. 打开 **设置 → 插件 → 浏览**，搜索 **GhostTab** 并点击安装*（或选择 **添加插件 → 从 Git 安装**，输入 `https://github.com/hyj0824/ghost-tab`）*。
 2. 批准所需权限（`file`、`edit` 与 `.winc-bin/ghost-tab`），Winc 会自动下载并校验对应平台的预编译程序。
-3. 在插件设置中填入 API Key（或将 **服务商** 切换为 **Ollama（本地）** 离线使用）。
+3. 打开 **GhostTab** 设置，填入 API Key（**DeepSeek** / **Mistral Codestral**），或将 **服务商** 切换为 **Ollama（本地）** 离线使用。
 
-### 本地构建与开发加载
+## 快捷键与状态栏
 
-```bash
-cargo build --release
-mkdir -p .winc-bin
-cp target/release/ghost-tab .winc-bin/ghost-tab
+| 操作 | Windows / Linux | macOS | 说明 |
+| --- | --- | --- | --- |
+| 接受建议 | `Tab` | `Tab` | Winc 原生幽灵文本接受 |
+| 取消建议 | `Esc` | `Esc` | 同时中止进行中的流式请求 |
+| 手动触发补全 | `Alt+\` | `Option+\` | 绕过禁用语言、本地缓存与错误冷却 |
+| 暂停 / 恢复自动补全 | `Alt+Shift+I` | `Option+Shift+I` | 或点击状态栏 `GhostTab` |
+
+**状态栏交互**：
+- **悬停** `GhostTab` 可查看当前服务商/模型、会话请求数、本地缓存命中与服务端 KV 缓存命中率。
+- **点击** `GhostTab` 可暂停/恢复；处于配置缺失（`缺少密钥` / `缺少地址` / `缺少模型`）、敏感文件（`已保护`）或接口报错状态时，点击会显示详情（报错状态同时重置冷却）而不会误暂停。
+
+## 服务商与设置项
+
+| 服务商 | 默认接口地址 | 默认模型 | API Key |
+| --- | --- | --- | --- |
+| `deepseek`（默认） | `https://api.deepseek.com/beta/completions` | `deepseek-flash` | 必填 |
+| `codestral` | `https://api.mistral.ai/v1/fim/completions` | `codestral-latest` | 必填 |
+| `ollama` | `http://localhost:11434/api/generate` | `qwen2.5-coder:7b` | 不需要 |
+| `custom` | 用户填写（必填） | 用户填写（必填） | 可选 |
+
+- **Ollama**：`接口地址` 留空默认使用 `http://localhost:11434`（自动拼接 `/api/generate`）；以 `/api/generate` 或 `/completions` 结尾的完整地址原样使用。
+- **自定义接口（`custom`）**：`接口地址` 与 `模型` 均为必填；填写如 `https://api.example.com/v1` 会自动拼接 `/completions`，以 `/completions` 或 `/api/generate` 结尾的完整地址原样使用。
+
+| 设置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `provider` | `deepseek` | 补全后端（`deepseek` / `codestral` / `ollama` / `custom`） |
+| `apiKey` | *（系统钥匙串）* | 通过 Winc `winc/getSecret` 安全保存在系统钥匙串中 |
+| `baseUrl` | `""` | 自定义接口地址或非默认 Ollama 地址 |
+| `model` | `""` | 可选覆盖默认模型（`custom` 模式必填） |
+| `contextSize` | `balanced` | `compact` / `balanced` / `large` 三档上下文与生成长度预设 |
+| `multiline` | `true` | 在行尾或空行允许多行补全建议 |
+| `debounceMs` | `250` | 停止输入后等待发起补全的防抖时长（`50`–`3000` ms） |
+| `disabledLanguages` | `markdown,plaintext` | 逗号分隔的语言标识，自动补全将跳过这些语言 |
+
+## 隐私、权限与 `.ghosttabignore`
+
+### 权限说明
+
+- `file`：读取工作区内已打开/导入的源码文件（以及当前 LSP 返回的只读定义）用于构建跨文件上下文。
+- `edit`：Winc 要求 `winc/setGhostText` 行内幽灵文本具备该权限（GhostTab 不会主动修改文件，仅在你按下 `Tab` 时由 Winc 插入建议文本）。
+- `process`（`.winc-bin/ghost-tab`）：通过 stdio JSON-RPC 运行本地 Rust 补全引擎。
+
+### 内置敏感文件保护
+
+GhostTab 在所有链路（当前编辑文件、已打开标签页、工作区内本地导入、LSP 定义读取）统一过滤敏感路径：
+
+- `.env`、`.env.*`、`*.env`、`.envrc`、`.npmrc`、`.netrc`、`.pypirc`
+- 私钥与证书（`id_rsa`、`id_ed25519`、`id_ecdsa`、`id_dsa`、`*.pem`、`*.key`、`*.p8`、`*.p12`、`*.pfx`、`*.jks`、`*.keystore`、`*.kdbx`、`*.crt`、`*.der`）
+- 文件名含 `secret`、`credential`、`private_key`、`privatekey`、`passwd` 的配置/数据/脚本文件（不会误杀 `src/secret_manager.rs` 等正常代码文件）
+- 内部与依赖目录（`.git/`、`.ssh/`、`.aws/`、`.gnupg/`、`node_modules/`、`target/`、`.venv/`、`venv/`）
+
+本地磁盘导入解析严格遵循 **Fail-Closed** 边界，仅限当前工作区根目录内读取（无工作区时仅限当前文件所在目录）。打开敏感文件时，状态栏显示 `GhostTab: 已保护`，零代码出网。
+
+### 项目级 `.ghosttabignore`
+
+可在工作区根目录放置 `.ghosttabignore` 按项目定制规则（保存后自动生效）：
+
+```gitignore
+# 跳过当前仓库中的内部/敏感文件
+*.internal.ts
+config/prod/
+src/**/private_*.rs
+
+# 使用 `!` 放行特定文件
+!config/secrets.example.yaml
 ```
 
-*（Windows 下请复制 `target/release/ghost-tab.exe` 到 `.winc-bin/ghost-tab.exe`。）*
+## 常见问题排查
 
-然后在 Winc 中打开 **设置 → 插件 → 添加插件 → 加载开发插件**，选择本目录即可。
+- **状态栏显示 `缺少密钥` / `缺少地址` / `缺少模型`**：点击状态栏查看提示，前往 **设置 → 插件 → GhostTab** 补全，或将 **服务商** 切换为 **Ollama（本地）**。
+- **Ollama 首次补全超时**：确认已启动 `ollama serve` 且已拉取模型（`ollama pull qwen2.5-coder:7b`）；首次冷加载到显存可能耗时数秒（GhostTab 读取超时为 35 秒）。
+- **Markdown / 纯文本不自动触发**：默认在 `disabledLanguages` 中，按 `Alt+\`（macOS 为 `Option+\`）可随时手动触发，或在设置中修改禁用语言。
+- **调试日志**：默认仅输出 `warn` 和 `error`，排查问题时开启详细日志：
+  ```bash
+  GHOST_TAB_LOG=debug winc .
+  ```
+  可选级别：`error`、`warn`（默认）、`debug`。
 
-## 隐私与安全说明
+## 开发与贡献
 
-- 插件仅将当前光标前后文与检索出的跨文件代码片段发送给用户所配置的服务商。
-- 本地磁盘导入解析采用 **Fail-Closed** 策略：严格限制在当前打开的工作区根目录（无工作区时仅限当前文件所在目录）内读取，并自动过滤敏感文件（`.env*`、`*secret*`、`*credential*`、`*.pem`、`*.key`、`.git/`、`node_modules/` 等）。
-- 如需 100% 本地离线、零数据出网，可将 `provider` 设为 `ollama`。
-
-## 调试日志
-
-默认仅输出 `warn` 和 `error` 级别日志以保持 `stderr` 静默；排查问题时可通过 `GHOST_TAB_LOG` 开启详细日志：
-
-```bash
-GHOST_TAB_LOG=debug winc .
-```
-
-可选级别：`error`、`warn`（默认）、`info`、`debug`。
-
-## 开发与测试
-
-```bash
-# 代码格式、静态检查与全量测试（49 个核心单测 + 2 个 E2E + 1 个 bench 库单测）
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-```
-
-### 目录结构
-
-```text
-src/
-├── main.rs            # 极简 stdio JSON-RPC 事件循环入口
-├── engine.rs          # 核心插件状态机（RPC、防抖、LSP 预取、幽灵文本生命周期）
-├── config.rs          # 多服务商默认值与配置解析校验
-├── document.rs        # Rope 文档存储与 32 行对齐 FIM 上下文切片
-├── context/           # 跨文件上下文引擎：mod.rs / bm25.rs / imports.rs / formatter.rs
-├── lsp_context.rs     # LSP 位置编码转换、目标符号提取、URI 与 hover 解析
-├── syntax.rs          # Tree-sitter RootPath、AST 定义/骨架压缩、语法感知截断
-├── fim.rs             # SSE 与 Ollama NDJSON 流式客户端及会话统计
-├── postprocess.rs     # FIM 特殊 token 清洗、后缀去重、逐词接受、LRU 缓存
-├── i18n.rs            # 运行时状态栏与提示多语言（中/英）
-├── language.rs        # 统一语言兼容表、扩展名推断与敏感路径过滤
-├── logging.rs         # 基于 GHOST_TAB_LOG 的分级日志宏
-└── rpc.rs             # Content-Length 帧封装 JSON-RPC 传输层
-tools/bench/           # 独立隔离的基准评测工作区子 crate（默认构建不编入）
-```
-
-## Benchmark 基准测试
-
-基准评测工具已隔离在独立子 crate `tools/bench`（包名 `ghost-tab-bench`）中，不污染默认插件构建：
-
-```bash
-# 官方 CrossCodeEval（Python / TypeScript）离线检索对比
-cargo run --release -p ghost-tab-bench --bin cceval-bench -- --lang python --limit 200
-cargo run --release -p ghost-tab-bench --bin cceval-bench -- --lang typescript --limit 200
-
-# 实测 deepseek-flash 的真实 Code EM / Edit Similarity / Identifier F1 / 费用
-DEEPSEEK_API_KEY=sk-... cargo run --release -p ghost-tab-bench --bin cceval-bench -- --lang python --limit 50 --live
-
-# 本地 Rust 代码库跨文件定义召回与 KV Cache 命中率模拟
-cargo run --release -p ghost-tab-bench --bin ghost-tab-bench -- --repo ./src
-```
-
-## 参与贡献
-
-欢迎提交 Issue 与 Pull Request，开发规范与新增语言支持指南见 [CONTRIBUTING.md](./CONTRIBUTING.md)。
+本地构建、代码架构与新增语言支持指南请参阅 [CONTRIBUTING.md](./CONTRIBUTING.md)。
 
 ## 许可证
 

@@ -1,128 +1,119 @@
-# GhostTab
+<p align="center">
+  <img src="./icons/ghost-tab.svg" width="52" height="52" alt="GhostTab icon" />
+</p>
 
-[![CI](https://github.com/hyj0824/ghost-tab/actions/workflows/ci.yml/badge.svg)](https://github.com/hyj0824/ghost-tab/actions/workflows/ci.yml)
+<h1 align="center">GhostTab</h1>
 
-Fast, lightweight Fill-in-the-Middle (FIM) ghost-text inline code completion for [Winc](https://github.com/DEEIX-AI/Winc), with multi-provider FIM support, cross-file LSP/AST/BM25 retrieval, and KV-cache-first cost engineering.
+<p align="center">
+  Fast, lightweight Fill-in-the-Middle (FIM) inline ghost-text code completion for <a href="https://github.com/DEEIX-AI/Winc">Winc</a> (<code>&gt;= 0.4.0</code>).
+</p>
 
-[中文文档](./README.zh-CN.md) · [Changelog](./CHANGELOG.md) · [Contributing](./CONTRIBUTING.md)
+<p align="center">
+  <a href="https://github.com/hyj0824/ghost-tab/actions/workflows/ci.yml"><img src="https://github.com/hyj0824/ghost-tab/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+</p>
+
+<p align="center">
+  <a href="./README.zh-CN.md">中文文档</a> · <a href="./CHANGELOG.md">Changelog</a> · <a href="./CONTRIBUTING.md">Contributing</a>
+</p>
 
 ## Highlights
 
-- **Native Winc Ghost Text**: Uses `winc/setGhostText` (protocol revision `>= 47`) for single-line and multi-line suggestions with native `Tab` accept, `Esc` dismiss, and flicker-free prefix-eating.
-- **Multi-Provider FIM Support**: Works out of the box with **DeepSeek FIM Beta**, **Mistral Codestral**, **local Ollama**, or any OpenAI-compatible FIM endpoint (`custom`).
-- **4-Stage Cross-File Context Engine**:
-  - **Winc Native LSP Definitions**: Queries `textDocument/typeDefinition`, `textDocument/definition`, and `textDocument/hover` fallback via `winc/lspRequest` in parallel during the typing debounce window (zero added latency).
-  - **Tree-sitter AST Context & Skeleton Compression**: Extracts enclosing RootPath signatures and exact AST definitions (Rust, Python, TypeScript/TSX, JavaScript/JSX) using each target file's own grammar, compressing large classes/impls into concise signature skeletons.
-  - **Budget-Partitioned Okapi BM25 + Local Imports + Recent Edits**: Reserves 45% character budget for exact LSP/AST definitions and 55% for IDF-weighted Okapi BM25 windows across open tabs, fail-closed workspace-bounded imports, and recent cross-file edits.
-  - **Syntax-Aware Multi-Line Truncation**: Uses Tree-sitter error-node detection to trim runaway incomplete trailing lines cleanly.
-- **KV-Cache-First Cost Engineering**:
-  - **Epoch-Pinned Cross-File Header** + **32-line aligned current-file prefix** keeps consecutive keystrokes append-only to maximize DeepSeek's KV Context Cache hit rate (`$0.006/1M` hit vs `$0.30/1M` miss).
-  - Automatic `max_tokens <= 48` cap on mid-line single-line completions, bounded stream drain preserving trailing `usage` & HTTP keep-alive, cross-file-aware local LRU cache, and live session telemetry in the status bar tooltip.
-- **Shortcuts & Controls** *(use `Option` for `Alt` on macOS)*:
-  - `Alt+\` — Force-trigger a fresh completion immediately (bypasses `disabledLanguages` and local cache)
-  - `Alt+Right` — Accept the next word/chunk incrementally
-  - `Alt+Shift+I` or status bar icon — Pause / resume auto completion
+- **Multi-Provider & Offline Ready**: Built-in support for **DeepSeek FIM**, **Mistral Codestral**, **Ollama (Local)**, and any OpenAI-compatible FIM endpoint.
+- **Cross-File Context & KV-Cache Friendly**: Combines Winc's native LSP definitions (`typeDefinition` / `definition` / `hover`), open tabs, and workspace-bounded imports with epoch-pinned, 32-line aligned prompts to keep consecutive keystrokes fast and cache-friendly.
+- **Privacy First**: API keys live in your system keychain (`winc/getSecret`), sensitive files are blocked automatically across every code path, and `.ghosttabignore` lets each repository customize rules.
 
-## Providers & Configuration
+## Installation
 
-| Provider | Default Endpoint | Default Model |
-| --- | --- | --- |
-| `deepseek` *(default)* | `https://api.deepseek.com/beta/completions` | `deepseek-flash` |
-| `codestral` | `https://api.mistral.ai/v1/fim/completions` | `codestral-latest` |
-| `ollama` | `http://localhost:11434/api/generate` | `qwen2.5-coder:7b` |
-| `custom` | User-specified OpenAI-compatible or `/api/generate` URL | User-specified |
+In Winc (`>= 0.4.0`):
 
-API keys are configured in Winc plugin settings and stored in your system keychain via `winc/getSecret`.
-
-## Install
-
-### Install from Git (Recommended)
-
-In Winc (`>= 0.4.1-nightly.1`):
-
-1. Open **Settings → Plugins → Add Plugin → Install from Git** and enter:
-   ```text
-   https://github.com/hyj0824/ghost-tab
-   ```
+1. Open **Settings → Plugins → Browse**, search for **GhostTab**, and click **Install** *(or choose **Add Plugin → Install from Git** with `https://github.com/hyj0824/ghost-tab`)*.
 2. Approve the requested permissions (`file`, `edit`, and `.winc-bin/ghost-tab`). Winc automatically downloads and verifies the prebuilt binary for your platform.
-3. Enter your API Key in GhostTab settings (or switch **Provider** to **Ollama (Local)** for offline use).
+3. Open **GhostTab** settings and enter your API Key (**DeepSeek** / **Codestral**), or switch **Provider** to **Ollama (Local)** for 100% offline use.
 
-### Build & Load Locally (Development)
+## Shortcuts & Status Bar
 
-```bash
-cargo build --release
-mkdir -p .winc-bin
-cp target/release/ghost-tab .winc-bin/ghost-tab
+| Action | Windows / Linux | macOS | Notes |
+| --- | --- | --- | --- |
+| Accept suggestion | `Tab` | `Tab` | Native Winc ghost-text acceptance |
+| Dismiss suggestion | `Esc` | `Esc` | Also cancels any in-flight stream |
+| Trigger completion now | `Alt+\` | `Option+\` | Bypasses disabled languages, local cache, and error cooldown |
+| Pause / resume auto completion | `Alt+Shift+I` | `Option+Shift+I` | Or click `GhostTab` in the status bar |
+
+**Status Bar Behavior**:
+- **Hover** over `GhostTab` to inspect the active provider/model, session request count, local cache hits, and KV cache hit rate.
+- **Click** `GhostTab` to pause/resume. When a configuration issue (`No Key`, `No URL`, `No Model`), protected file (`Protected`), or API error is active, clicking shows details (and clears retry cooldown for errors) instead of pausing.
+
+## Providers & Settings
+
+| Provider | Default Endpoint | Default Model | API Key |
+| --- | --- | --- | --- |
+| `deepseek` *(default)* | `https://api.deepseek.com/beta/completions` | `deepseek-flash` | Required |
+| `codestral` | `https://api.mistral.ai/v1/fim/completions` | `codestral-latest` | Required |
+| `ollama` | `http://localhost:11434/api/generate` | `qwen2.5-coder:7b` | Not required |
+| `custom` | User-specified *(required)* | User-specified *(required)* | Optional |
+
+- **Ollama**: Leave `Base URL` empty for `http://localhost:11434` (`/api/generate` is appended automatically). Full URLs ending in `/api/generate` or `/completions` are used as-is.
+- **Custom**: Both `Base URL` and `Model` are required. Base URLs such as `https://api.example.com/v1` automatically append `/completions`; full URLs ending in `/completions` or `/api/generate` are used as-is.
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `provider` | `deepseek` | Completion backend (`deepseek`, `codestral`, `ollama`, `custom`) |
+| `apiKey` | *(keychain)* | Stored securely in your system keychain via `winc/getSecret` |
+| `baseUrl` | `""` | Custom endpoint URL or non-default Ollama host |
+| `model` | `""` | Optional model override (required for `custom`) |
+| `contextSize` | `balanced` | `compact`, `balanced`, or `large` context & token budget preset |
+| `multiline` | `true` | Allow multi-line suggestions at line end or blank lines |
+| `debounceMs` | `250` | Typing pause before requesting completion (`50`–`3000` ms) |
+| `disabledLanguages` | `markdown,plaintext` | Comma-separated language IDs where auto-trigger is skipped |
+
+## Privacy, Permissions & `.ghosttabignore`
+
+### Permissions
+
+- `file` — Reads open/imported files in the workspace (and read-only definitions returned by your active LSP) for cross-file context.
+- `edit` — Required by Winc for `winc/setGhostText` inline suggestions (GhostTab never writes to files directly; text is only inserted when you press `Tab`).
+- `process` (`.winc-bin/ghost-tab`) — Runs the local GhostTab Rust completion engine over stdio JSON-RPC.
+
+### Built-in Sensitive File Protection
+
+GhostTab automatically skips sensitive paths across all code paths (active editing, open tabs, workspace-bounded local imports, and LSP definition reads):
+
+- `.env`, `.env.*`, `*.env`, `.envrc`, `.npmrc`, `.netrc`, `.pypirc`
+- Private keys & certificates (`id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`, `*.pem`, `*.key`, `*.p8`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.kdbx`, `*.crt`, `*.der`)
+- Config/data/script files containing `secret`, `credential`, `private_key`, `privatekey`, or `passwd` (normal source files like `src/secret_manager.rs` are not falsely blocked)
+- Internal & dependency directories (`.git/`, `.ssh/`, `.aws/`, `.gnupg/`, `node_modules/`, `target/`, `.venv/`, `venv/`)
+
+Disk-based import scanning is **fail-closed** and restricted strictly to the workspace root (or the current file's directory when no workspace is open). When editing a protected file, the status bar shows `GhostTab: Protected` and zero code leaves your machine.
+
+### Per-Project `.ghosttabignore`
+
+Add a `.ghosttabignore` file to your workspace root to customize rules per repository (reloaded automatically on save):
+
+```gitignore
+# Skip internal or proprietary files in this repository
+*.internal.ts
+config/prod/
+src/**/private_*.rs
+
+# Re-allow a built-in rule with leading `!`
+!config/secrets.example.yaml
 ```
 
-*(On Windows, copy `target/release/ghost-tab.exe` to `.winc-bin/ghost-tab.exe`.)*
+## Troubleshooting
 
-Then in Winc: **Settings → Plugins → Add Plugin → Load Development Plugin** and select this directory.
+- **Status bar shows `No Key` / `No URL` / `No Model`**: Click the status bar item for details, then update **Settings → Plugins → GhostTab** (or switch **Provider** to **Ollama (Local)**).
+- **Ollama times out on first completion**: Ensure `ollama serve` is running and the model is pulled (`ollama pull qwen2.5-coder:7b`). Cold-loading models into VRAM can take a few seconds (GhostTab uses a 35s read timeout).
+- **No auto-completion in Markdown or plain text**: `markdown,plaintext` are skipped by default. Press `Alt+\` (`Option+\`) to trigger on demand or edit `Disabled Languages`.
+- **Debug logs**: GhostTab only logs `warn` and `error` by default. Enable verbose diagnostics with:
+  ```bash
+  GHOST_TAB_LOG=debug winc .
+  ```
+  Supported levels: `error`, `warn` *(default)*, `debug`.
 
-## Privacy & Security
+## Contributing & Development
 
-- Only the current cursor prefix/suffix and selected cross-file snippets are sent to the FIM provider you configure.
-- Disk-based local import resolution is **fail-closed**: reads are strictly restricted to the open workspace root (or the current file's directory when no workspace is open) and automatically filter sensitive files (`.env*`, `*secret*`, `*credential*`, `*.pem`, `*.key`, `.git/`, `node_modules/`, etc.).
-- For 100% local, zero-cloud code completion, set `provider` to `ollama`.
-
-## Debugging & Logging
-
-By default GhostTab keeps `stderr` quiet (`warn` and `error` only). Set `GHOST_TAB_LOG` when troubleshooting:
-
-```bash
-GHOST_TAB_LOG=debug winc .
-```
-
-Supported levels: `error`, `warn` *(default)*, `info`, `debug`.
-
-## Development & Tests
-
-```bash
-# Formatting, lints, and full test suite (49 unit + 2 E2E + 1 bench-lib tests)
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-```
-
-### Architecture Overview
-
-```text
-src/
-├── main.rs            # Minimal stdio JSON-RPC event loop entry point
-├── engine.rs          # Core plugin state machine (RPC, debounce, LSP prefetch, ghost lifecycle)
-├── config.rs          # Provider defaults and clamped plugin settings
-├── document.rs        # Rope-backed document store & 32-line aligned FIM context slicing
-├── context/           # Cross-file engine: mod.rs, bm25.rs, imports.rs, formatter.rs
-├── lsp_context.rs     # LSP position encoding, symbol targeting, URI/hover parsing
-├── syntax.rs          # Tree-sitter RootPath, AST definition/skeleton extraction, truncation
-├── fim.rs             # Streaming SSE & Ollama NDJSON FIM client + session usage stats
-├── postprocess.rs     # Sentinel stripping, suffix overlap trimming, partial accept, LRU cache
-├── i18n.rs            # Runtime status bar & notice localization (en / zh)
-├── language.rs        # Shared language compatibility, extension inference, sensitive path filter
-├── logging.rs         # GHOST_TAB_LOG leveled stderr macros
-└── rpc.rs             # Content-Length framed JSON-RPC transport
-tools/bench/           # Isolated evaluation workspace crate (not built by default)
-```
-
-## Benchmarks
-
-Benchmarks live in the isolated workspace crate `tools/bench` (`ghost-tab-bench`) so default plugin builds stay lean:
-
-```bash
-# Official CrossCodeEval (Python / TypeScript) offline retrieval comparison
-cargo run --release -p ghost-tab-bench --bin cceval-bench -- --lang python --limit 200
-cargo run --release -p ghost-tab-bench --bin cceval-bench -- --lang typescript --limit 200
-
-# Live DeepSeek-Flash Code EM / Edit Similarity / Identifier F1 / Cost comparison
-DEEPSEEK_API_KEY=sk-... cargo run --release -p ghost-tab-bench --bin cceval-bench -- --lang python --limit 50 --live
-
-# Local Rust repository retrieval + KV-cache hit simulation
-cargo run --release -p ghost-tab-bench --bin ghost-tab-bench -- --repo ./src
-```
-
-## Contributing
-
-Contributions are welcome! See [CONTRIBUTING.md](./CONTRIBUTING.md) for development guidelines and how to add support for new languages.
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for local build instructions, architecture overview, and how to add language support.
 
 ## License
 
