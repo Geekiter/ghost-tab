@@ -1,333 +1,502 @@
 use std::collections::HashSet;
 
-use tree_sitter::{Language, Node, Parser, Point};
-
 use crate::context::collect_identifiers;
 
-fn ts_language(lang_id: &str) -> Option<Language> {
-    match lang_id.to_ascii_lowercase().as_str() {
-        "rust" | "rs" => Some(tree_sitter_rust::LANGUAGE.into()),
-        "python" | "py" => Some(tree_sitter_python::LANGUAGE.into()),
-        "typescript" | "ts" => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
-        "typescriptreact" | "tsx" => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
-        "javascript" | "js" | "javascriptreact" | "jsx" => {
-            Some(tree_sitter_javascript::LANGUAGE.into())
+fn is_indent_scoped(lang_id: &str) -> bool {
+    matches!(lang_id.to_ascii_lowercase().as_str(), "python" | "py")
+}
+
+fn line_indent(line: &str) -> usize {
+    let mut n = 0usize;
+    for b in line.bytes() {
+        match b {
+            b' ' => n += 1,
+            b'\t' => n += 4,
+            _ => break,
         }
-        _ => None,
     }
+    n
 }
 
-fn parse_tree(lang_id: &str, text: &str) -> Option<tree_sitter::Tree> {
-    let language = ts_language(lang_id)?;
-    let mut parser = Parser::new();
-    parser.set_language(&language).ok()?;
-    parser.parse(text, None)
+fn is_comment_only(trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+        || trimmed.starts_with("--")
 }
 
-fn is_definition_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        // Rust
-        "struct_item"
-            | "enum_item"
-            | "trait_item"
-            | "type_item"
-            | "function_item"
-            | "impl_item"
-            | "const_item"
-            // Python
-            | "class_definition"
-            | "function_definition"
-            | "decorated_definition"
-            // TypeScript / JavaScript
-            | "interface_declaration"
-            | "type_alias_declaration"
-            | "class_declaration"
-            | "function_declaration"
-            | "method_definition"
-            | "enum_declaration"
-            | "export_statement"
-    )
+fn is_scope_header_line(trimmed: &str) -> bool {
+    if is_comment_only(trimmed) {
+        return false;
+    }
+    let s = strip_leading_qualifiers(trimmed);
+    const HEADERS: &[&str] = &[
+        "fn ",
+        "impl ",
+        "impl<",
+        "trait ",
+        "struct ",
+        "enum ",
+        "class ",
+        "def ",
+        "function ",
+        "interface ",
+        "func ",
+        "namespace ",
+        "module ",
+    ];
+    if HEADERS.iter().any(|kw| s.starts_with(kw)) {
+        return true;
+    }
+    // JS/TS/Java/C# method header ending in `{` with `(` (e.g. `render(page: Page) {`)
+    let ends_block = trimmed.ends_with('{') || trimmed.ends_with(':');
+    ends_block && trimmed.contains('(') && !is_control_flow_header(s)
 }
 
-fn is_scope_header_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "function_item"
-            | "impl_item"
-            | "trait_item"
-            | "struct_item"
-            | "class_definition"
-            | "function_definition"
-            | "class_declaration"
-            | "interface_declaration"
-            | "method_definition"
-            | "function_declaration"
-    )
+fn is_control_flow_header(s: &str) -> bool {
+    const CTRL: &[&str] = &[
+        "if ", "if(", "elif ", "else", "for ", "for(", "while ", "while(", "match ", "switch ",
+        "switch(", "catch ", "catch(", "try", "with ", "loop",
+    ];
+    CTRL.iter().any(|kw| s.starts_with(kw))
 }
 
-/// Continue-style RootPath Context Provider:
-/// Walks from the AST node at `cursor_line` (1-based) up to the file root and extracts
-/// identifiers from all enclosing function / method / impl / class / interface headers.
-/// Even deep inside a 100-line function, this keeps parameter and return types hot!
+fn strip_leading_qualifiers(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(after_pub) = s.strip_prefix("pub(") {
+            if let Some((_, tail)) = after_pub.split_once(')') {
+                s = tail;
+                continue;
+            }
+        }
+        let mut stripped = false;
+        for kw in [
+            "pub ",
+            "export ",
+            "default ",
+            "declare ",
+            "abstract ",
+            "async ",
+            "unsafe ",
+            "public ",
+            "private ",
+            "protected ",
+            "internal ",
+            "static ",
+            "final ",
+            "override ",
+            "readonly ",
+        ] {
+            if let Some(tail) = s.strip_prefix(kw) {
+                s = tail;
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    s.trim_start()
+}
+
+/// Lightweight universal RootPath Context Provider:
+/// Walks upward from `cursor_line_1based` by indentation levels and extracts identifiers from
+/// enclosing function / method / impl / class / interface headers across all languages.
 pub fn extract_root_path_identifiers(
-    lang_id: &str,
+    _lang_id: &str,
     text: &str,
     cursor_line_1based: usize,
 ) -> HashSet<String> {
     let mut out = HashSet::new();
-    let Some(tree) = parse_tree(lang_id, text) else {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
         return out;
-    };
-    let row = cursor_line_1based.saturating_sub(1);
-    let point = Point::new(row, 0);
-    let Some(mut node) = tree.root_node().descendant_for_point_range(point, point) else {
-        return out;
-    };
+    }
+    let row = cursor_line_1based
+        .saturating_sub(1)
+        .min(lines.len().saturating_sub(1));
 
-    loop {
-        if is_scope_header_kind(node.kind()) {
-            let header = extract_node_header(node, text);
-            collect_identifiers(&header, &mut out);
+    // Anchor initial indent on the cursor line or the nearest non-empty line above it.
+    let mut min_indent = usize::MAX;
+    for idx in (0..=row).rev() {
+        let trimmed = lines[idx].trim();
+        if !trimmed.is_empty() {
+            min_indent = line_indent(lines[idx]);
+            if is_scope_header_line(trimmed) {
+                collect_header_span(&lines, idx, &mut out);
+            }
+            break;
         }
-        match node.parent() {
-            Some(p) => node = p,
-            None => break,
+    }
+    if min_indent == usize::MAX {
+        return out;
+    }
+
+    let scan_floor = row.saturating_sub(250);
+    for idx in (scan_floor..row).rev() {
+        let line = lines[idx];
+        let trimmed = line.trim();
+        if is_comment_only(trimmed) {
+            continue;
+        }
+        let ind = line_indent(line);
+        if ind < min_indent {
+            min_indent = ind;
+            if is_scope_header_line(trimmed) {
+                collect_header_span(&lines, idx, &mut out);
+            }
+            if min_indent == 0 && !is_control_flow_header(strip_leading_qualifiers(trimmed)) {
+                break;
+            }
         }
     }
     out
 }
 
-/// Extracts the exact complete AST definition covering `target_line_1based` (1-based).
-/// If the definition is a large class/impl/trait exceeding `max_lines`, automatically compresses
-/// it into a compact structural skeleton (header + field/method signatures without long bodies)!
-pub fn extract_ast_definition_at_line(
+fn collect_header_span(lines: &[&str], start: usize, out: &mut HashSet<String>) {
+    let end = (start + 4).min(lines.len());
+    for &line in &lines[start..end] {
+        collect_identifiers(line, out);
+        let t = line.trim_end();
+        if t.contains('{') || t.ends_with(':') {
+            break;
+        }
+    }
+}
+
+/// Extracts a complete definition starting at `target_line_1based` (1-based) using universal
+/// indentation (Python) or brace-depth (Rust/TS/JS/Go/C++/Java/...) rules.
+/// Large classes/impls/traits exceeding `max_lines` are compressed into a concise signature
+/// skeleton (header + field/method headers).
+pub fn extract_definition_at_line(
     lang_id: &str,
     text: &str,
     target_line_1based: usize,
     max_lines: usize,
 ) -> Option<String> {
-    let tree = parse_tree(lang_id, text)?;
-    let row = target_line_1based.saturating_sub(1);
     let lines: Vec<&str> = text.lines().collect();
-    if row >= lines.len() {
+    let row = target_line_1based.checked_sub(1)?;
+    if row >= lines.len() || max_lines == 0 {
         return None;
     }
-    let col = lines[row]
-        .bytes()
-        .position(|b| !b.is_ascii_whitespace())
-        .unwrap_or(0);
-    let point = Point::new(row, col);
-    let mut node = tree.root_node().descendant_for_point_range(point, point)?;
+    if is_indent_scoped(lang_id) {
+        Some(extract_indent_definition(&lines, row, max_lines))
+    } else {
+        Some(extract_brace_definition(&lines, row, max_lines))
+    }
+}
 
-    // Walk up to the nearest definition node (preferring inner method over whole impl if cursor is on a method,
-    // or outer struct/class/export if on the declaration line).
-    let mut def_node: Option<Node<'_>> = None;
-    loop {
-        if is_definition_kind(node.kind()) {
-            def_node = Some(node);
-            // If wrapped in `export_statement` or `decorated_definition`, include the wrapper.
-            if let Some(p) = node.parent() {
-                if matches!(p.kind(), "export_statement" | "decorated_definition") {
-                    def_node = Some(p);
-                }
+fn extract_indent_definition(lines: &[&str], start: usize, max_lines: usize) -> String {
+    let base_indent = line_indent(lines[start]);
+
+    // Find the end of the header (may span multiple lines if params wrap before `):`).
+    let mut header_end = start;
+    let mut paren_depth = 0i32;
+    for (idx, &line) in lines
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(6.min(lines.len() - start))
+    {
+        for ch in line.chars() {
+            match ch {
+                '(' | '[' => paren_depth += 1,
+                ')' | ']' => paren_depth -= 1,
+                _ => {}
             }
-            break;
         }
-        match node.parent() {
-            Some(p) => node = p,
-            None => break,
-        }
-    }
-
-    let def = def_node?;
-    let start_row = def.start_position().row;
-    let end_row = def.end_position().row;
-    let span_lines = end_row.saturating_sub(start_row) + 1;
-
-    if span_lines <= max_lines {
-        let slice = &text[def.byte_range()];
-        return Some(slice.to_owned());
-    }
-
-    // Large class / impl / trait: build a compact signature skeleton!
-    Some(compress_large_definition(def, text, max_lines))
-}
-
-fn extract_node_header(node: Node<'_>, text: &str) -> String {
-    let slice = &text[node.byte_range()];
-    let mut out = String::new();
-    for (i, line) in slice.lines().enumerate() {
-        if i >= 4 {
-            break;
-        }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(line);
-        if line.contains('{') || line.trim_end().ends_with(':') {
+        header_end = idx;
+        if paren_depth <= 0 && line.trim_end().ends_with(':') {
             break;
         }
     }
-    out
-}
 
-fn compress_large_definition(def: Node<'_>, text: &str, max_lines: usize) -> String {
-    let mut out = Vec::new();
-    let header = extract_node_header(def, text);
-    for l in header.lines() {
-        out.push(l.to_owned());
+    // Find full block extent bounded at a reasonable scan cap.
+    let scan_limit = (start + 200).min(lines.len());
+    let mut last_non_empty = header_end + 1;
+    for (idx, &line) in lines
+        .iter()
+        .enumerate()
+        .take(scan_limit)
+        .skip(header_end + 1)
+    {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if line_indent(line) <= base_indent {
+            break;
+        }
+        last_non_empty = idx + 1;
+    }
+    let block_end = last_non_empty;
+
+    if block_end - start <= max_lines {
+        return lines[start..block_end].join("\n");
     }
 
-    // Walk direct children / body children for fields and method signatures.
-    let mut stack = vec![def];
-    while let Some(cur) = stack.pop() {
+    // Large class/block: build a skeleton of header + direct child member signatures.
+    let mut out: Vec<&str> = Vec::with_capacity(max_lines);
+    for &line in &lines[start..=header_end] {
         if out.len() >= max_lines {
             break;
         }
-        let mut cursor = cur.walk();
-        let children: Vec<Node<'_>> = cur.children(&mut cursor).collect();
-        for child in children.into_iter().rev() {
-            let k = child.kind();
-            if matches!(
-                k,
-                "declaration_list"
-                    | "field_declaration_list"
-                    | "class_body"
-                    | "interface_body"
-                    | "object_type"
-                    | "block"
-            ) {
-                stack.push(child);
-            } else if matches!(
-                k,
-                "function_item"
-                    | "function_signature_item"
-                    | "function_definition"
-                    | "method_definition"
-                    | "method_signature"
-                    | "property_signature"
-                    | "public_field_definition"
-                    | "field_declaration"
-                    | "const_item"
-                    | "type_item"
-            ) {
-                let sig = extract_node_header(child, text);
-                for line in sig.lines() {
-                    if out.len() >= max_lines {
-                        break;
+        out.push(line);
+    }
+
+    let mut member_indent: Option<usize> = None;
+    let mut idx = header_end + 1;
+    while idx < block_end && out.len() < max_lines {
+        let line = lines[idx];
+        let trimmed = line.trim();
+        if is_comment_only(trimmed) || trimmed.starts_with("\"\"\"") || trimmed.starts_with("'''") {
+            idx += 1;
+            continue;
+        }
+        let ind = line_indent(line);
+        let target_ind = *member_indent.get_or_insert(ind);
+        if ind == target_ind {
+            let is_member = trimmed.starts_with("def ")
+                || trimmed.starts_with("async def ")
+                || trimmed.starts_with("class ")
+                || trimmed.starts_with('@')
+                || (trimmed.contains(':') && !trimmed.starts_with("return "));
+            if is_member {
+                out.push(line);
+                if (trimmed.starts_with("def ") || trimmed.starts_with("async def "))
+                    && !trimmed.ends_with(':')
+                {
+                    // Include continuation lines of multi-line method signature (up to 2).
+                    for extra in 1..=2 {
+                        if idx + extra < block_end && out.len() < max_lines {
+                            out.push(lines[idx + extra]);
+                            if lines[idx + extra].trim_end().ends_with(':') {
+                                idx += extra;
+                                break;
+                            }
+                        }
                     }
-                    out.push(line.to_owned());
                 }
             }
         }
+        idx += 1;
     }
 
+    if out.len() <= header_end - start + 1 {
+        return lines[start..(start + max_lines).min(block_end)].join("\n");
+    }
     out.join("\n")
 }
 
-/// Syntax-aware truncation for multi-line completions:
-/// 1. Ensures balanced closing delimiters against the immediate prefix/suffix.
-/// 2. For languages with Tree-sitter grammars, checks whether trimming trailing incomplete lines
-///    eliminates syntax errors introduced by the completion (without discarding valid completions).
+fn extract_brace_definition(lines: &[&str], start: usize, max_lines: usize) -> String {
+    let scan_limit = (start + 200).min(lines.len());
+    let mut brace_depth = 0i32;
+    let mut saw_open_brace = false;
+    let mut header_end = start;
+    let mut block_end = start + 1;
+
+    for (idx, &line) in lines.iter().enumerate().take(scan_limit).skip(start) {
+        let prev_saw = saw_open_brace;
+        let (opens, closes) = count_braces_outside_strings(line);
+        if opens > 0 {
+            saw_open_brace = true;
+            if !prev_saw {
+                header_end = idx;
+            }
+        }
+        brace_depth += opens - closes;
+        block_end = idx + 1;
+
+        if saw_open_brace && brace_depth <= 0 {
+            break;
+        }
+        if !saw_open_brace && idx > start && line.trim().is_empty() {
+            block_end = idx;
+            break;
+        }
+        if !saw_open_brace && line.trim_end().ends_with(';') {
+            break;
+        }
+    }
+
+    if block_end - start <= max_lines {
+        return lines[start..block_end].join("\n");
+    }
+
+    // Large struct/impl/trait/class/interface: keep header + depth-1 member signatures.
+    let mut out: Vec<&str> = Vec::with_capacity(max_lines);
+    for &line in &lines[start..=header_end] {
+        if out.len() >= max_lines {
+            break;
+        }
+        out.push(line);
+    }
+
+    let mut depth = 0i32;
+    for &line in &lines[start..=header_end] {
+        let (o, c) = count_braces_outside_strings(line);
+        depth += o - c;
+    }
+
+    for &line in &lines[(header_end + 1)..block_end] {
+        if out.len() >= max_lines {
+            break;
+        }
+        let trimmed = line.trim();
+        let (o, c) = count_braces_outside_strings(line);
+        if depth == 1 && !is_comment_only(trimmed) && trimmed != "}" && trimmed != "};" {
+            let s = strip_leading_qualifiers(trimmed);
+            let is_sig = is_scope_header_line(trimmed)
+                || s.starts_with("const ")
+                || s.starts_with("type ")
+                || trimmed.ends_with(',')
+                || trimmed.ends_with(';');
+            if is_sig {
+                out.push(line);
+            }
+        }
+        depth += o - c;
+        if depth <= 0 {
+            break;
+        }
+    }
+
+    if out.len() <= header_end - start + 1 {
+        return lines[start..(start + max_lines).min(block_end)].join("\n");
+    }
+    out.join("\n")
+}
+
+fn count_braces_outside_strings(line: &str) -> (i32, i32) {
+    let mut opens = 0i32;
+    let mut closes = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut chars = line.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '/' && chars.peek() == Some(&'/') {
+            break;
+        }
+        match ch {
+            '"' | '\'' | '`' => quote = Some(ch),
+            '{' => opens += 1,
+            '}' => closes += 1,
+            _ => {}
+        }
+    }
+    (opens, closes)
+}
+
+/// Lightweight syntax-aware truncation for multi-line completions:
+/// trims trailing lines that were obviously truncated mid-construct (unclosed delimiters,
+/// unclosed strings, or dangling incomplete headers) without discarding valid completions.
 pub fn truncate_syntax_aware(
-    lang_id: &str,
-    prefix: &str,
+    _lang_id: &str,
+    _prefix: &str,
     completion: &str,
     suffix: &str,
 ) -> String {
-    if completion.is_empty() {
-        return String::new();
-    }
-
-    // Fast path for single-line: check unmatched extra closing brackets only if suffix already has them.
-    if !completion.contains('\n') {
+    if completion.is_empty() || !completion.contains('\n') {
         return completion.to_owned();
     }
+    let suffix_first = suffix.lines().next().unwrap_or("").trim();
+    let lines: Vec<&str> = completion.split('\n').collect();
+    let mut keep = lines.len();
 
-    let Some(_) = ts_language(lang_id) else {
-        return completion.to_owned();
-    };
-
-    // Build a bounded local window (~80 lines before + completion + ~40 lines after) for fast <0.3ms parsing.
-    let local_prefix = tail_lines(prefix, 80);
-    let local_suffix = head_lines(suffix, 40);
-
-    let full_src = format!("{local_prefix}{completion}{local_suffix}");
-    let Some(full_tree) = parse_tree(lang_id, &full_src) else {
-        return completion.to_owned();
-    };
-    let full_errors = count_error_nodes(full_tree.root_node());
-    if full_errors == 0 {
-        return completion.to_owned();
-    }
-
-    // Try progressively trimming trailing lines (keeping at least 1 non-empty line) to find
-    // the longest prefix of `completion` that achieves strictly fewer syntax errors!
-    let comp_lines: Vec<&str> = completion.split('\n').collect();
-    for keep in (1..comp_lines.len()).rev() {
-        let candidate = comp_lines[..keep].join("\n");
-        if candidate.trim().is_empty() {
+    while keep > 1 {
+        let last = lines[keep - 1].trim();
+        if last.is_empty() {
+            keep -= 1;
             continue;
         }
-        let cand_src = format!("{local_prefix}{candidate}{local_suffix}");
-        if let Some(cand_tree) = parse_tree(lang_id, &cand_src) {
-            if count_error_nodes(cand_tree.root_node()) < full_errors {
-                return candidate;
-            }
+        if is_truncated_tail_line(last, suffix_first) {
+            keep -= 1;
+        } else {
+            break;
         }
     }
 
-    completion.to_owned()
+    lines[..keep].join("\n")
 }
 
-fn count_error_nodes(root: Node<'_>) -> usize {
-    if !root.has_error() {
-        return 0;
-    }
-    let mut count = 0usize;
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if node.is_error() || node.is_missing() {
-            count += 1;
+fn is_truncated_tail_line(last_trimmed: &str, suffix_first: &str) -> bool {
+    // Check unclosed parens/brackets/braces on the trailing line unless suffix closes them.
+    let mut parens = 0i32;
+    let mut brackets = 0i32;
+    let mut braces = 0i32;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut escaped = false;
+
+    for ch in last_trimmed.chars() {
+        if in_double || in_backtick {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if in_double && ch == '"' {
+                in_double = false;
+            } else if in_backtick && ch == '`' {
+                in_backtick = false;
+            }
             continue;
         }
-        if node.has_error() {
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                if child.has_error() || child.is_error() || child.is_missing() {
-                    stack.push(child);
-                }
-            }
+        match ch {
+            '"' => in_double = true,
+            '`' => in_backtick = true,
+            '(' => parens += 1,
+            ')' => parens -= 1,
+            '[' => brackets += 1,
+            ']' => brackets -= 1,
+            '{' => braces += 1,
+            '}' => braces -= 1,
+            _ => {}
         }
     }
-    count
-}
 
-fn tail_lines(s: &str, max_lines: usize) -> &str {
-    let mut count = 0usize;
-    for (idx, ch) in s.char_indices().rev() {
-        if ch == '\n' {
-            count += 1;
-            if count >= max_lines {
-                return &s[idx + 1..];
-            }
-        }
+    if in_double || in_backtick {
+        return true;
     }
-    s
-}
-
-fn head_lines(s: &str, max_lines: usize) -> &str {
-    let mut count = 0usize;
-    for (idx, ch) in s.char_indices() {
-        if ch == '\n' {
-            count += 1;
-            if count >= max_lines {
-                return &s[..idx];
-            }
-        }
+    if (parens > 0 && !suffix_first.starts_with(')'))
+        || (brackets > 0 && !suffix_first.starts_with(']'))
+    {
+        return true;
     }
-    s
+    // A dangling `{` is normal for opening a block ONLY if suffix continues inside;
+    // an isolated cut-off header like `fn foo(` was already caught by `parens > 0`,
+    // and an incomplete trailing binary op / dot / keyword is also clearly cut off.
+    if braces > 0 && suffix_first.is_empty() {
+        return true;
+    }
+    if last_trimmed.ends_with('.')
+        || last_trimmed.ends_with("->")
+        || last_trimmed.ends_with("=>")
+        || last_trimmed.ends_with('=')
+        || last_trimmed.ends_with("&&")
+        || last_trimmed.ends_with("||")
+    {
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -348,7 +517,7 @@ class CacheManager:
 def other():
     pass
 ";
-        let def = extract_ast_definition_at_line("python", py, 1, 18).unwrap();
+        let def = extract_definition_at_line("python", py, 1, 18).unwrap();
         assert!(def.contains("class CacheManager:"));
         assert!(def.contains("def get(self, key: str):"));
         assert!(!def.contains("def other()"));

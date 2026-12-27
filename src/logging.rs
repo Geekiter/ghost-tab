@@ -5,8 +5,7 @@ use std::sync::OnceLock;
 pub enum LogLevel {
     Error = 0,
     Warn = 1,
-    Info = 2,
-    Debug = 3,
+    Debug = 2,
 }
 
 impl LogLevel {
@@ -15,7 +14,6 @@ impl LogLevel {
         match raw.trim().to_ascii_lowercase().as_str() {
             "error" | "off" | "none" | "0" => Self::Error,
             "warn" | "warning" => Self::Warn,
-            "info" => Self::Info,
             "debug" | "trace" | "1" | "true" => Self::Debug,
             _ => Self::Warn,
         }
@@ -73,7 +71,6 @@ mod tests {
     fn parses_log_levels_with_quiet_default() {
         assert_eq!(LogLevel::parse("debug"), LogLevel::Debug);
         assert_eq!(LogLevel::parse("1"), LogLevel::Debug);
-        assert_eq!(LogLevel::parse("info"), LogLevel::Info);
         assert_eq!(LogLevel::parse("warn"), LogLevel::Warn);
         assert_eq!(LogLevel::parse("error"), LogLevel::Error);
         assert_eq!(LogLevel::parse("unknown"), LogLevel::Warn);

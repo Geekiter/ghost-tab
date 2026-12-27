@@ -62,7 +62,7 @@ where
 }
 
 #[tokio::test]
-async fn e2e_ghost_tab_cross_file_fim_prefix_eating_and_partial_accept() {
+async fn e2e_ghost_tab_cross_file_fim_prefix_eating_and_sensitive_guard() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let hit_count = Arc::new(AtomicUsize::new(0));
@@ -132,7 +132,7 @@ async fn e2e_ghost_tab_cross_file_fim_prefix_eating_and_partial_accept() {
             "method": "winc/initialize",
             "params": {
                 "protocol": 1,
-                "version": "0.3.1030",
+                "version": "0.4.0",
                 "workspace": "/repo",
                 "capabilities": {
                     "revision": 47,
@@ -140,14 +140,11 @@ async fn e2e_ghost_tab_cross_file_fim_prefix_eating_and_partial_accept() {
                     "notifications": ["winc/setGhostText", "winc/watchSelection", "winc/setStatus"]
                 },
                 "settings": {
-                    "enabled": true,
                     "provider": "custom",
                     "baseUrl": format!("http://{addr}"),
                     "model": "deepseek-flash",
-                    "crossFileContext": true,
-                    "crossFileChars": 2048,
+                    "contextSize": "balanced",
                     "debounceMs": 50,
-                    "maxTokens": 64,
                     "multiline": true
                 }
             }
@@ -272,68 +269,52 @@ async fn e2e_ghost_tab_cross_file_fim_prefix_eating_and_partial_accept() {
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(hit_count.load(Ordering::SeqCst), 1);
 
-    // Partial accept (`accept-word`).
+    // Editing a sensitive file (`.env`) must NOT hit the FIM endpoint and must surface Protected status.
     write_frame(
         &mut stdin,
         &json!({
             "jsonrpc": "2.0",
-            "method": "winc/action",
-            "params": { "action": "accept-word", "context": {} }
+            "method": "winc/documentOpened",
+            "params": {
+                "document": 3,
+                "revision": 0,
+                "name": ".env",
+                "path": "/repo/.env",
+                "language": "shell",
+                "readOnly": false,
+                "modified": false,
+                "text": "API_SECRET="
+            }
         }),
     )
     .await;
-
-    let edit_req = read_until(&mut stdout, |m| {
-        m.get("method").and_then(Value::as_str) == Some("winc/applyEdit")
-    })
-    .await;
-    assert_eq!(edit_req["params"]["edits"][0]["text"], " a");
-
-    write_frame(
-        &mut stdin,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": edit_req["id"],
-            "result": { "revision": 3 }
-        }),
-    )
-    .await;
-
-    let remainder_ghost = read_until(&mut stdout, |m| {
-        m.get("method").and_then(Value::as_str) == Some("winc/setGhostText")
-            && m["params"]["revision"] == 3
-    })
-    .await;
-    assert_eq!(
-        remainder_ghost["params"]["position"],
-        json!({ "line": 4, "column": 9 })
-    );
-    assert_eq!(
-        remainder_ghost["params"]["text"],
-        " <= 1:\n        return a"
-    );
-
-    // Editor also sends the matching `winc/documentChanged` for `applyEdit`;
-    // it must be reconciled cleanly without firing a second API request.
     write_frame(
         &mut stdin,
         &json!({
             "jsonrpc": "2.0",
             "method": "winc/documentChanged",
             "params": {
-                "document": 1,
-                "revision": 3,
-                "baseRevision": 2,
+                "document": 3,
+                "revision": 1,
+                "baseRevision": 0,
                 "modified": true,
                 "changes": [{
-                    "start": { "line": 4, "column": 7 },
-                    "end": { "line": 4, "column": 7 },
-                    "text": " a"
+                    "start": { "line": 1, "column": 12 },
+                    "end": { "line": 1, "column": 12 },
+                    "text": "supersecret"
                 }]
             }
         }),
     )
     .await;
+    let protected = read_until(&mut stdout, |m| {
+        m.get("method").and_then(Value::as_str) == Some("winc/setStatus")
+            && m["params"]["text"] == "GhostTab: Protected"
+    })
+    .await;
+    assert!(protected["params"]["tooltip"]
+        .as_str()
+        .is_some_and(|t| t.contains(".ghosttabignore")));
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(hit_count.load(Ordering::SeqCst), 1);
 
@@ -397,14 +378,13 @@ async fn e2e_ollama_ndjson_streaming_and_status_toggle() {
             "method": "winc/initialize",
             "params": {
                 "protocol": 1,
-                "version": "0.3.1030",
+                "version": "0.4.0",
                 "capabilities": { "revision": 47 },
                 "settings": {
-                    "enabled": true,
                     "provider": "ollama",
                     "baseUrl": format!("http://{addr}"),
                     "model": "qwen2.5-coder:7b",
-                    "crossFileContext": false,
+                    "contextSize": "compact",
                     "debounceMs": 50
                 }
             }

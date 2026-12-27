@@ -28,35 +28,6 @@ pub struct TokenUsage {
     pub cache_miss_tokens: u64,
 }
 
-impl TokenUsage {
-    /// Estimates cost in USD according to provider pricing:
-    /// - DeepSeek Flash (peak): $0.30/1M miss, $0.006/1M hit, $1.20/1M output
-    /// - Mistral Codestral: $0.30/1M miss, $0.03/1M hit, $0.90/1M output
-    /// - Ollama (local): $0.00
-    /// - Custom: `None` (unknown third-party / self-hosted pricing)
-    pub fn estimated_usd(&self, provider: FimProvider) -> Option<f64> {
-        let (miss_rate, hit_rate, out_rate) = match provider {
-            FimProvider::DeepSeek => (0.30, 0.006, 1.20),
-            FimProvider::Codestral => (0.30, 0.03, 0.90),
-            FimProvider::Ollama => return Some(0.0),
-            FimProvider::Custom => return None,
-        };
-        let hit = self.cache_hit_tokens as f64 * (hit_rate / 1_000_000.0);
-        let miss_tokens = if self.cache_miss_tokens > 0 || self.cache_hit_tokens > 0 {
-            self.cache_miss_tokens
-        } else {
-            self.prompt_tokens
-        };
-        let miss = miss_tokens as f64 * (miss_rate / 1_000_000.0);
-        let out = self.completion_tokens as f64 * (out_rate / 1_000_000.0);
-        Some(hit + miss + out)
-    }
-
-    pub fn estimated_usd_deepseek_flash(&self) -> f64 {
-        self.estimated_usd(FimProvider::DeepSeek).unwrap_or(0.0)
-    }
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct SessionStats {
     pub requests: u64,
@@ -84,14 +55,8 @@ impl SessionStats {
         Some(self.cache_hit_tokens as f64 / denom as f64)
     }
 
-    pub fn estimated_usd(&self, provider: FimProvider) -> Option<f64> {
-        TokenUsage {
-            prompt_tokens: self.prompt_tokens,
-            completion_tokens: self.completion_tokens,
-            cache_hit_tokens: self.cache_hit_tokens,
-            cache_miss_tokens: self.cache_miss_tokens,
-        }
-        .estimated_usd(provider)
+    pub fn reset(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -205,7 +170,7 @@ impl FimClient {
     pub fn new() -> Result<Self, reqwest::Error> {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(25))
+            .read_timeout(Duration::from_secs(35))
             .user_agent(concat!("ghost-tab/", env!("CARGO_PKG_VERSION")))
             .build()?;
         Ok(Self { http })
@@ -216,7 +181,7 @@ impl FimClient {
     pub async fn complete_streaming<F>(
         &self,
         req: &FimRequest,
-        mut on_partial: F,
+        on_partial: F,
     ) -> Result<FimResponse, FimError>
     where
         F: FnMut(&str),
@@ -286,8 +251,7 @@ impl FimClient {
         }
 
         if is_ollama_native {
-            return self
-                .consume_ollama_ndjson(response, req, started, on_partial)
+            return consume_line_stream(response, req, started, on_partial, parse_ollama_event)
                 .await;
         }
 
@@ -313,117 +277,108 @@ impl FimClient {
             });
         }
 
-        let mut stream = response.bytes_stream();
-        let mut line_buf = Vec::<u8>::new();
-        let mut acc =
-            StreamAccumulator::new(started, req.single_line, req.max_bytes, req.max_lines);
-
-        loop {
-            let next_chunk = match acc.remaining_drain_timeout() {
-                Some(wait) => match tokio::time::timeout(wait, stream.next()).await {
-                    Ok(item) => item,
-                    Err(_) => return Ok(acc.finish()),
-                },
-                None => stream.next().await,
-            };
-            let Some(chunk_res) = next_chunk else {
-                break;
-            };
-            let chunk = chunk_res.map_err(|e| FimError::Network(e.to_string()))?;
-            if acc.stopped && acc.record_drain_bytes(chunk.len()) {
-                return Ok(acc.finish());
-            }
-            for &byte in chunk.as_ref() {
-                if byte == b'\n' {
-                    let line = String::from_utf8_lossy(&line_buf);
-                    let trimmed = line.trim();
-                    let action = parse_sse_line(trimmed);
-                    line_buf.clear();
-
-                    match action {
-                        SseAction::Done => return Ok(acc.finish()),
-                        SseAction::Chunk { delta, chunk_usage } => {
-                            acc.push(delta.as_deref(), chunk_usage, &mut on_partial);
-                            if acc.should_abort_now() {
-                                return Ok(acc.finish());
-                            }
-                        }
-                        SseAction::Ignore => {}
-                    }
-                } else {
-                    line_buf.push(byte);
-                }
-            }
-        }
-
-        if !line_buf.is_empty() {
-            let line = String::from_utf8_lossy(&line_buf);
-            if let SseAction::Chunk { delta, chunk_usage } = parse_sse_line(line.trim()) {
-                acc.push(delta.as_deref(), chunk_usage, &mut on_partial);
-            }
-        }
-
-        Ok(acc.finish())
+        consume_line_stream(response, req, started, on_partial, parse_sse_event).await
     }
+}
 
-    async fn consume_ollama_ndjson<F>(
-        &self,
-        response: reqwest::Response,
-        req: &FimRequest,
-        started: Instant,
-        mut on_partial: F,
-    ) -> Result<FimResponse, FimError>
-    where
-        F: FnMut(&str),
-    {
-        let mut stream = response.bytes_stream();
-        let mut line_buf = Vec::<u8>::new();
-        let mut acc =
-            StreamAccumulator::new(started, req.single_line, req.max_bytes, req.max_lines);
+enum StreamLineEvent {
+    Chunk {
+        delta: Option<String>,
+        usage: Option<TokenUsage>,
+        done: bool,
+    },
+    Done,
+    Ignore,
+}
 
-        loop {
-            let next_chunk = match acc.remaining_drain_timeout() {
-                Some(wait) => match tokio::time::timeout(wait, stream.next()).await {
-                    Ok(item) => item,
-                    Err(_) => return Ok(acc.finish()),
-                },
-                None => stream.next().await,
-            };
-            let Some(chunk_res) = next_chunk else {
-                break;
-            };
-            let chunk = chunk_res.map_err(|e| FimError::Network(e.to_string()))?;
-            if acc.stopped && acc.record_drain_bytes(chunk.len()) {
-                return Ok(acc.finish());
-            }
-            for &byte in chunk.as_ref() {
-                if byte == b'\n' {
-                    let line = String::from_utf8_lossy(&line_buf);
-                    let trimmed = line.trim();
-                    let parsed = parse_ollama_line(trimmed);
-                    line_buf.clear();
+fn parse_sse_event(line: &str) -> StreamLineEvent {
+    match parse_sse_line(line) {
+        SseAction::Done => StreamLineEvent::Done,
+        SseAction::Ignore => StreamLineEvent::Ignore,
+        SseAction::Chunk { delta, chunk_usage } => StreamLineEvent::Chunk {
+            delta,
+            usage: chunk_usage,
+            done: false,
+        },
+    }
+}
 
-                    if let Some((delta, done, chunk_usage)) = parsed {
-                        acc.push(Some(&delta), chunk_usage, &mut on_partial);
+fn parse_ollama_event(line: &str) -> StreamLineEvent {
+    match parse_ollama_line(line) {
+        Some((delta, done, usage)) => StreamLineEvent::Chunk {
+            delta: Some(delta),
+            usage,
+            done,
+        },
+        None => StreamLineEvent::Ignore,
+    }
+}
+
+async fn consume_line_stream<F, P>(
+    response: reqwest::Response,
+    req: &FimRequest,
+    started: Instant,
+    mut on_partial: F,
+    mut parse_line: P,
+) -> Result<FimResponse, FimError>
+where
+    F: FnMut(&str),
+    P: FnMut(&str) -> StreamLineEvent,
+{
+    let mut stream = response.bytes_stream();
+    let mut line_buf = Vec::<u8>::new();
+    let mut acc = StreamAccumulator::new(started, req.single_line, req.max_bytes, req.max_lines);
+
+    loop {
+        let next_chunk = match acc.remaining_drain_timeout() {
+            Some(wait) => match tokio::time::timeout(wait, stream.next()).await {
+                Ok(item) => item,
+                Err(_) => return Ok(acc.finish()),
+            },
+            None => stream.next().await,
+        };
+        let Some(chunk_res) = next_chunk else {
+            break;
+        };
+        let chunk = chunk_res.map_err(|e| FimError::Network(e.to_string()))?;
+        if acc.stopped && acc.record_drain_bytes(chunk.len()) {
+            return Ok(acc.finish());
+        }
+        for &byte in chunk.as_ref() {
+            if byte == b'\n' {
+                let line = String::from_utf8_lossy(&line_buf);
+                let event = parse_line(line.trim());
+                line_buf.clear();
+
+                match event {
+                    StreamLineEvent::Done => return Ok(acc.finish()),
+                    StreamLineEvent::Chunk { delta, usage, done } => {
+                        acc.push(delta.as_deref(), usage, &mut on_partial);
                         if done || acc.should_abort_now() {
                             return Ok(acc.finish());
                         }
                     }
-                } else {
-                    line_buf.push(byte);
+                    StreamLineEvent::Ignore => {}
                 }
+            } else {
+                if line_buf.len() >= MAX_STREAM_LINE_BYTES {
+                    return Err(FimError::Network(
+                        "stream line exceeded safety limit".to_owned(),
+                    ));
+                }
+                line_buf.push(byte);
             }
         }
-
-        if !line_buf.is_empty() {
-            let line = String::from_utf8_lossy(&line_buf);
-            if let Some((delta, _, chunk_usage)) = parse_ollama_line(line.trim()) {
-                acc.push(Some(&delta), chunk_usage, &mut on_partial);
-            }
-        }
-
-        Ok(acc.finish())
     }
+
+    if !line_buf.is_empty() {
+        let line = String::from_utf8_lossy(&line_buf);
+        if let StreamLineEvent::Chunk { delta, usage, .. } = parse_line(line.trim()) {
+            acc.push(delta.as_deref(), usage, &mut on_partial);
+        }
+    }
+
+    Ok(acc.finish())
 }
 
 /// Bounded grace limits when draining a stream after hitting a logical stop condition
@@ -431,6 +386,7 @@ impl FimClient {
 /// and HTTP keep-alive connections are reused without stalling on runaway servers.
 const MAX_DRAIN_BYTES: usize = 4096;
 const MAX_DRAIN_DURATION: Duration = Duration::from_millis(150);
+const MAX_STREAM_LINE_BYTES: usize = 1024 * 1024;
 
 struct StreamAccumulator {
     started: Instant,
@@ -482,7 +438,6 @@ impl StreamAccumulator {
             self.ttft_ms = Some(self.started.elapsed().as_millis() as u64);
         }
         if self.stopped {
-            self.drain_bytes += delta.len();
             return;
         }
 
@@ -763,22 +718,19 @@ mod tests {
     }
 
     #[test]
-    fn computes_provider_costs() {
-        let u = TokenUsage {
+    fn tracks_session_cache_hit_ratio() {
+        let mut stats = SessionStats::default();
+        assert_eq!(stats.cache_hit_ratio(), None);
+        stats.record(&TokenUsage {
             prompt_tokens: 1000,
             completion_tokens: 20,
             cache_hit_tokens: 900,
             cache_miss_tokens: 100,
-        };
-        assert!((u.estimated_usd(FimProvider::DeepSeek).unwrap() - 0.0000594).abs() < 1e-9);
-        assert!((u.estimated_usd(FimProvider::Codestral).unwrap() - 0.000075).abs() < 1e-9);
-        assert_eq!(u.estimated_usd(FimProvider::Ollama), Some(0.0));
-        assert_eq!(u.estimated_usd(FimProvider::Custom), None);
-
-        let mut stats = SessionStats::default();
-        stats.record(&u);
-        assert_eq!(stats.estimated_usd(FimProvider::Custom), None);
-        assert!(stats.estimated_usd(FimProvider::DeepSeek).is_some());
+        });
+        assert!((stats.cache_hit_ratio().unwrap() - 0.9).abs() < 1e-9);
+        stats.reset();
+        assert_eq!(stats.requests, 0);
+        assert_eq!(stats.cache_hit_ratio(), None);
     }
 
     #[test]

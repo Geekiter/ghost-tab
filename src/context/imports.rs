@@ -1,16 +1,18 @@
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::document::DocumentState;
-use crate::language::is_sensitive_path;
+use crate::ignore::SensitiveMatcher;
 
 /// Resolves relative local imports and sibling files for `doc`, strictly bounded
 /// inside `workspace_root` (or `current_path.parent()` when no workspace root is open)
-/// and filtering out sensitive files.
+/// and filtering out sensitive files (built-in + `.ghosttabignore`).
 pub fn resolve_imported_and_sibling_files(
     doc: &DocumentState,
     current_path: &Path,
     workspace_root: Option<&Path>,
+    sensitive: &SensitiveMatcher,
 ) -> Vec<(PathBuf, bool)> {
     let Some(parent_dir) = current_path.parent() else {
         return Vec::new();
@@ -54,12 +56,14 @@ pub fn resolve_imported_and_sibling_files(
                                 &mut found,
                                 parent_dir.join(format!("{name}.rs")),
                                 &allowed_root,
+                                sensitive,
                                 true,
                             );
                             push_if_inside(
                                 &mut found,
                                 parent_dir.join(name).join("mod.rs"),
                                 &allowed_root,
+                                sensitive,
                                 true,
                             );
                         }
@@ -81,6 +85,7 @@ pub fn resolve_imported_and_sibling_files(
                                         src,
                                         &segments[1..],
                                         &allowed_root,
+                                        sensitive,
                                     );
                                 }
                             }
@@ -91,6 +96,7 @@ pub fn resolve_imported_and_sibling_files(
                                     parent_dir,
                                     &segments[1..],
                                     &allowed_root,
+                                    sensitive,
                                 );
                                 if let Some(grand) = parent_dir.parent() {
                                     resolve_rust_mod_chain(
@@ -98,44 +104,29 @@ pub fn resolve_imported_and_sibling_files(
                                         grand,
                                         &segments[1..],
                                         &allowed_root,
+                                        sensitive,
                                     );
                                 }
                             }
-                            first
-                                if is_simple_segment(first)
-                                    && !matches!(
-                                        first,
-                                        "std"
-                                            | "core"
-                                            | "alloc"
-                                            | "serde"
-                                            | "serde_json"
-                                            | "tokio"
-                                            | "reqwest"
-                                    ) =>
-                            {
+                            "self" => {
+                                resolve_rust_mod_chain(
+                                    &mut found,
+                                    parent_dir,
+                                    &segments[1..],
+                                    &allowed_root,
+                                    sensitive,
+                                );
+                            }
+                            first if is_simple_segment(first) => {
+                                // Only resolve direct local child modules (skip speculative multi-root
+                                // filesystem probing for external crates).
                                 resolve_rust_mod_chain(
                                     &mut found,
                                     parent_dir,
                                     &segments,
                                     &allowed_root,
+                                    sensitive,
                                 );
-                                if let Some(ref src) = src_dir {
-                                    resolve_rust_mod_chain(
-                                        &mut found,
-                                        src,
-                                        &segments,
-                                        &allowed_root,
-                                    );
-                                    if segments.len() >= 2 {
-                                        resolve_rust_mod_chain(
-                                            &mut found,
-                                            src,
-                                            &segments[1..],
-                                            &allowed_root,
-                                        );
-                                    }
-                                }
                             }
                             _ => {}
                         }
@@ -152,7 +143,7 @@ pub fn resolve_imported_and_sibling_files(
                         .collect();
                     siblings.sort();
                     for sib in siblings {
-                        push_if_inside(&mut found, sib, &allowed_root, false);
+                        push_if_inside(&mut found, sib, &allowed_root, sensitive, false);
                     }
                 }
             }
@@ -173,8 +164,15 @@ pub fn resolve_imported_and_sibling_files(
                         "/index.tsx",
                         "/index.js",
                     ] {
-                        let cand = PathBuf::from(format!("{}{ext}", base.display()));
-                        push_if_inside(&mut found, cand, &allowed_root, true);
+                        let mut cand_os = OsString::from(base.as_os_str());
+                        cand_os.push(ext);
+                        push_if_inside(
+                            &mut found,
+                            PathBuf::from(cand_os),
+                            &allowed_root,
+                            sensitive,
+                            true,
+                        );
                     }
                 }
             }
@@ -199,12 +197,14 @@ pub fn resolve_imported_and_sibling_files(
                                     &mut found,
                                     base.join(format!("{rel_path}.py")),
                                     &allowed_root,
+                                    sensitive,
                                     true,
                                 );
                                 push_if_inside(
                                     &mut found,
                                     base.join(&rel_path).join("__init__.py"),
                                     &allowed_root,
+                                    sensitive,
                                     true,
                                 );
                             }
@@ -214,6 +214,7 @@ pub fn resolve_imported_and_sibling_files(
                                     &mut found,
                                     parent_dir.join(format!("{seg}.py")),
                                     &allowed_root,
+                                    sensitive,
                                     true,
                                 );
                             }
@@ -227,7 +228,13 @@ pub fn resolve_imported_and_sibling_files(
                 let t = line.trim();
                 if let Some(rest) = t.strip_prefix("#include \"") {
                     if let Some((inc, _)) = rest.split_once('"') {
-                        push_if_inside(&mut found, parent_dir.join(inc), &allowed_root, true);
+                        push_if_inside(
+                            &mut found,
+                            parent_dir.join(inc),
+                            &allowed_root,
+                            sensitive,
+                            true,
+                        );
                     }
                 }
             }
@@ -247,7 +254,7 @@ pub fn resolve_imported_and_sibling_files(
                     .collect();
                 siblings.sort();
                 for sib in siblings {
-                    push_if_inside(&mut found, sib, &allowed_root, false);
+                    push_if_inside(&mut found, sib, &allowed_root, sensitive, false);
                 }
             }
         }
@@ -276,14 +283,27 @@ fn resolve_rust_mod_chain(
     base_dir: &Path,
     segments: &[&str],
     allowed_root: &Path,
+    sensitive: &SensitiveMatcher,
 ) {
     let mut dir = base_dir.to_path_buf();
     for seg in segments {
         if !is_simple_segment(seg) {
             break;
         }
-        push_if_inside(out, dir.join(format!("{seg}.rs")), allowed_root, true);
-        push_if_inside(out, dir.join(seg).join("mod.rs"), allowed_root, true);
+        push_if_inside(
+            out,
+            dir.join(format!("{seg}.rs")),
+            allowed_root,
+            sensitive,
+            true,
+        );
+        push_if_inside(
+            out,
+            dir.join(seg).join("mod.rs"),
+            allowed_root,
+            sensitive,
+            true,
+        );
         dir = dir.join(seg);
     }
 }
@@ -309,15 +329,16 @@ fn push_if_inside(
     out: &mut Vec<(PathBuf, bool)>,
     cand: PathBuf,
     allowed_root: &Path,
+    sensitive: &SensitiveMatcher,
     direct: bool,
 ) {
-    if !cand.is_file() || is_sensitive_path(&cand) {
+    if !cand.is_file() || sensitive.is_sensitive_cached(&cand) {
         return;
     }
     let Ok(canon) = fs::canonicalize(&cand) else {
         return;
     };
-    if is_sensitive_path(&canon) || !canon.starts_with(allowed_root) {
+    if sensitive.is_sensitive_cached(&canon) || !canon.starts_with(allowed_root) {
         return;
     }
     if !out.iter().any(|(p, _)| p == &canon) {
@@ -349,13 +370,13 @@ mod tests {
 
         let outside = base.join("outside.ts");
         let inside = sub.join("helper.ts");
-        let secret = sub.join("secrets.ts");
+        let secret = sub.join("secrets.json");
         let main_file = sub.join("main.ts");
 
         fs::write(&outside, "export const OUTSIDE = 1;\n").unwrap();
         fs::write(&inside, "export const HELPER = 2;\n").unwrap();
-        fs::write(&secret, "export const API_SECRET = 'top-secret';\n").unwrap();
-        let src = "import '../outside';\nimport './helper';\nimport './secrets';\n";
+        fs::write(&secret, "{\"API_SECRET\": \"top-secret\"}\n").unwrap();
+        let src = "import '../outside';\nimport './helper';\nimport './secrets.json';\n";
         fs::write(&main_file, src).unwrap();
 
         let doc = DocumentState {
@@ -370,16 +391,20 @@ mod tests {
         };
 
         // Without workspace_root, `../outside` must be rejected and `secrets.ts` must be rejected.
-        let found_no_ws = resolve_imported_and_sibling_files(&doc, &main_file, None);
+        let matcher_no_ws = SensitiveMatcher::new(None);
+        let found_no_ws =
+            resolve_imported_and_sibling_files(&doc, &main_file, None, &matcher_no_ws);
         assert_eq!(found_no_ws.len(), 1);
         assert_eq!(found_no_ws[0].0, fs::canonicalize(&inside).unwrap());
 
         // With workspace_root = base, `../outside` is allowed inside workspace, `secrets.ts` still rejected.
-        let found_with_ws = resolve_imported_and_sibling_files(&doc, &main_file, Some(&base));
+        let matcher_ws = SensitiveMatcher::new(Some(base.clone()));
+        let found_with_ws =
+            resolve_imported_and_sibling_files(&doc, &main_file, Some(&base), &matcher_ws);
         assert_eq!(found_with_ws.len(), 2);
         assert!(found_with_ws
             .iter()
-            .all(|(p, _)| !p.ends_with("secrets.ts")));
+            .all(|(p, _)| !p.ends_with("secrets.json")));
 
         let _ = fs::remove_dir_all(&base);
     }

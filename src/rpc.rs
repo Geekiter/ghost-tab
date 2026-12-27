@@ -174,31 +174,6 @@ impl RpcSender {
         );
     }
 
-    pub fn apply_insert(
-        &self,
-        id: u64,
-        document: u64,
-        revision: u64,
-        position: Position,
-        text: &str,
-    ) {
-        self.request(
-            id,
-            "winc/applyEdit",
-            json!({
-                "document": document,
-                "revision": revision,
-                "edits": [
-                    {
-                        "start": position.to_json(),
-                        "end": position.to_json(),
-                        "text": text,
-                    }
-                ]
-            }),
-        );
-    }
-
     pub fn show_notice(&self, message: &str) {
         self.notify("winc/notify", json!({ "message": message }));
     }

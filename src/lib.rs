@@ -4,6 +4,7 @@ pub mod document;
 pub mod engine;
 pub mod fim;
 pub mod i18n;
+pub mod ignore;
 pub mod language;
 pub mod logging;
 pub mod lsp_context;

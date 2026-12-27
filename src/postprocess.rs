@@ -150,7 +150,7 @@ pub fn clean_completion(
     }
 }
 
-/// Cleans raw FIM output AND applies Tree-sitter syntax-aware multi-line truncation.
+/// Cleans raw FIM output AND applies syntax-aware multi-line truncation.
 pub fn clean_completion_with_syntax(
     language: &str,
     prefix: &str,
@@ -209,13 +209,17 @@ fn trim_suffix_overlap(completion: &str, suffix: &str) -> String {
     let suffix_lf = normalize_lf(suffix);
     let suffix_first_line = suffix_lf.split('\n').next().unwrap_or("");
 
-    // 1. Direct overlap between completion end and the start of suffix (up to 128 bytes).
+    // 1. Direct overlap between completion end and the start of suffix (up to 128 bytes),
+    //    rejecting any cut that would unbalance delimiters owned by the completion itself
+    //    (e.g. `foo()` inside `call(|)` must NOT lose its closing `)`).
     let max_check = completion.len().min(suffix_lf.len()).min(128);
     let mut best_overlap = 0usize;
     for len in (1..=max_check).rev() {
-        if completion.is_char_boundary(completion.len() - len)
+        let cut = completion.len() - len;
+        if completion.is_char_boundary(cut)
             && suffix_lf.is_char_boundary(len)
-            && completion[completion.len() - len..] == suffix_lf[..len]
+            && completion[cut..] == suffix_lf[..len]
+            && trim_preserves_delimiter_balance(completion, cut)
         {
             best_overlap = len;
             break;
@@ -234,11 +238,13 @@ fn trim_suffix_overlap(completion: &str, suffix: &str) -> String {
         if !suffix_trimmed.is_empty() && suffix_trimmed.len() < suffix_first_line.len() {
             let max_c = trimmed.len().min(suffix_trimmed.len()).min(64);
             for len in (1..=max_c).rev() {
-                if trimmed.is_char_boundary(trimmed.len() - len)
+                let cut = trimmed.len() - len;
+                if trimmed.is_char_boundary(cut)
                     && suffix_trimmed.is_char_boundary(len)
-                    && trimmed[trimmed.len() - len..] == suffix_trimmed[..len]
+                    && trimmed[cut..] == suffix_trimmed[..len]
+                    && trim_preserves_delimiter_balance(&trimmed, cut)
                 {
-                    trimmed.truncate(trimmed.len() - len);
+                    trimmed.truncate(cut);
                     break;
                 }
             }
@@ -260,6 +266,72 @@ fn trim_suffix_overlap(completion: &str, suffix: &str) -> String {
     trimmed
 }
 
+/// Returns `true` if truncating `full` at byte offset `cut` does not leave behind
+/// more unmatched opening delimiters (`(`, `[`, `{`) or break even double-quote/backtick
+/// parity compared to `full`.
+fn trim_preserves_delimiter_balance(full: &str, cut: usize) -> bool {
+    let remaining = &full[..cut];
+    for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
+        if unmatched_opens(remaining, open, close) > unmatched_opens(full, open, close) {
+            return false;
+        }
+    }
+    for quote in ['"', '`'] {
+        let full_count = count_unescaped(full, quote);
+        if full_count > 0 && full_count % 2 == 0 && count_unescaped(remaining, quote) % 2 == 1 {
+            return false;
+        }
+    }
+    true
+}
+
+fn unmatched_opens(s: &str, open: char, close: char) -> usize {
+    let mut depth = 0usize;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_double = true;
+            continue;
+        }
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth = depth.saturating_sub(1);
+        }
+    }
+    depth
+}
+
+fn count_unescaped(s: &str, target: char) -> usize {
+    let mut count = 0usize;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == target {
+            count += 1;
+        }
+    }
+    count
+}
+
 fn clamp_ghost_limits(text: &str, max_bytes: usize, max_lines: usize) -> String {
     let max_lines = max_lines.max(1);
     let mut out = String::with_capacity(text.len().min(max_bytes));
@@ -279,87 +351,6 @@ fn clamp_ghost_limits(text: &str, max_bytes: usize, max_lines: usize) -> String 
     }
 
     out
-}
-
-/// Extracts the next word/chunk for partial acceptance (`Alt+Right`), returning `(accepted, remainder)`.
-pub fn take_next_word(text: &str) -> (&str, &str) {
-    if text.is_empty() {
-        return ("", "");
-    }
-    let mut chars = text.char_indices().peekable();
-    let Some((_, first)) = chars.next() else {
-        return ("", "");
-    };
-
-    // If starting with a newline, accept the newline plus any leading indentation on the next line.
-    if first == '\n' {
-        let mut end = first.len_utf8();
-        while let Some(&(idx, ch)) = chars.peek() {
-            if ch == ' ' || ch == '\t' {
-                end = idx + ch.len_utf8();
-                chars.next();
-            } else {
-                break;
-            }
-        }
-        return text.split_at(end);
-    }
-
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let mut end = first.len_utf8();
-
-    if first == ' ' || first == '\t' {
-        // Consume leading spaces/tabs AND the immediately following word/symbol if on the same line.
-        while let Some(&(idx, ch)) = chars.peek() {
-            if ch == ' ' || ch == '\t' {
-                end = idx + ch.len_utf8();
-                chars.next();
-            } else {
-                break;
-            }
-        }
-        if let Some(&(idx, ch)) = chars.peek() {
-            if ch != '\n' {
-                let word_mode = is_word(ch);
-                end = idx + ch.len_utf8();
-                chars.next();
-                if word_mode {
-                    while let Some(&(i, c)) = chars.peek() {
-                        if is_word(c) {
-                            end = i + c.len_utf8();
-                            chars.next();
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        return text.split_at(end);
-    }
-
-    if is_word(first) {
-        while let Some(&(idx, ch)) = chars.peek() {
-            if is_word(ch) {
-                end = idx + ch.len_utf8();
-                chars.next();
-            } else {
-                break;
-            }
-        }
-        return text.split_at(end);
-    }
-
-    // Punctuation / operator cluster (excluding whitespace and newlines)
-    while let Some(&(idx, ch)) = chars.peek() {
-        if !is_word(ch) && !ch.is_whitespace() {
-            end = idx + ch.len_utf8();
-            chars.next();
-        } else {
-            break;
-        }
-    }
-    text.split_at(end)
 }
 
 /// Small bounded LRU cache keyed by prefix tail + suffix head + mode.
@@ -455,11 +446,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn trims_suffix_overlap_and_duplicate_next_line() {
+    fn trims_suffix_overlap_while_preserving_balanced_delimiters() {
+        // Unmatched closing delimiters overlapping suffix ARE trimmed:
         assert_eq!(
-            clean_completion("foo(bar);", ");\n}", true, 16384, 64).as_deref(),
-            Some("foo(bar")
+            clean_completion("bar);", ");\n}", true, 16384, 64).as_deref(),
+            Some("bar")
         );
+        assert_eq!(
+            clean_completion("foo(bar));", ");\n}", true, 16384, 64).as_deref(),
+            Some("foo(bar)")
+        );
+        assert_eq!(
+            clean_completion("foo(bar);", ";\n}", true, 16384, 64).as_deref(),
+            Some("foo(bar)")
+        );
+        assert_eq!(
+            clean_completion("hello\";", "\";", true, 16384, 64).as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            clean_completion("get_bar()", "bar()", true, 16384, 64).as_deref(),
+            Some("get_")
+        );
+
+        // Balanced delimiters owned by the completion itself MUST be preserved:
+        assert_eq!(
+            clean_completion("foo()", ")", true, 16384, 64).as_deref(),
+            Some("foo()")
+        );
+        assert_eq!(
+            clean_completion("foo(bar)", ");\n}", true, 16384, 64).as_deref(),
+            Some("foo(bar)")
+        );
+        assert_eq!(
+            clean_completion("arr[0]", "]", true, 16384, 64).as_deref(),
+            Some("arr[0]")
+        );
+        assert_eq!(
+            clean_completion("\"ok\"", "\"", true, 16384, 64).as_deref(),
+            Some("\"ok\"")
+        );
+
+        // Duplicate next line on multi-line completion is still trimmed:
         assert_eq!(
             clean_completion("let a = 1;\nreturn a;", "\nreturn a;\n}", false, 16384, 64)
                 .as_deref(),
@@ -497,13 +525,6 @@ mod tests {
                 text: "o\n  bar".to_owned(),
             })
         );
-    }
-
-    #[test]
-    fn partial_accept_splits_words_cleanly() {
-        assert_eq!(take_next_word("hello_world(x)"), ("hello_world", "(x)"));
-        assert_eq!(take_next_word("  let x = 1"), ("  let", " x = 1"));
-        assert_eq!(take_next_word("\n    return 0;"), ("\n    ", "return 0;"));
     }
 
     #[test]

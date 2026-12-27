@@ -41,7 +41,7 @@ async fn main() {
     let mut engine = Engine::new(RpcSender::new(out_tx), fim, worker_tx);
 
     loop {
-        let sleep_until = engine.next_trigger_deadline();
+        let sleep_until = engine.next_wake_deadline();
 
         tokio::select! {
             maybe_msg = in_rx.recv() => {
@@ -66,7 +66,7 @@ async fn main() {
                     None => std::future::pending::<()>().await,
                 }
             } => {
-                engine.fire_pending_trigger();
+                engine.on_timer_tick();
             }
         }
     }

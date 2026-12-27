@@ -8,16 +8,16 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::document::{DocumentState, DocumentStore};
-use crate::language::{infer_language_from_path, is_sensitive_path, languages_compatible};
+use crate::ignore::SensitiveMatcher;
+use crate::language::{infer_language_from_path, languages_compatible};
 use crate::lsp_context::LspDefinitionEntry;
 use crate::rpc::Position;
 use crate::syntax;
 
 pub use bm25::collect_identifiers;
-pub use formatter::format_cross_file_header;
 
-use bm25::{capture_definition_end, collect_query_ident_tf, extract_defined_symbol};
-use formatter::truncate_lines_to_chars;
+use bm25::{collect_query_ident_tf, extract_defined_symbol};
+use formatter::{format_cross_file_header, truncate_lines_to_chars};
 use imports::{resolve_imported_and_sibling_files, slice_lines};
 
 const WINDOW_LINES: usize = 32;
@@ -25,6 +25,7 @@ const WINDOW_STRIDE: usize = 16;
 const MAX_DEF_LINES: usize = 18;
 const MAX_SNIPPETS: usize = 5;
 const MAX_DISK_FILE_BYTES: u64 = 64 * 1024;
+const MAX_OPEN_TAB_BYTES: usize = 256 * 1024;
 const MAX_IMPORT_FILES: usize = 12;
 const PIN_LINE_BUCKET: usize = 16;
 const PIN_TTL: Duration = Duration::from_secs(45);
@@ -36,26 +37,6 @@ pub struct RetrievedSnippet {
     pub end_line: usize,
     pub content: String,
     pub score: f64,
-    pub source: SnippetSource,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SnippetSource {
-    LspDef,
-    SymbolDef,
-    ImportedFile,
-    OpenTab,
-    RecentEdit,
-}
-
-#[derive(Debug, Clone)]
-struct RecentEdit {
-    document_id: u64,
-    display_path: String,
-    language: String,
-    start_line: usize,
-    snippet: String,
-    at: Instant,
 }
 
 struct CachedDiskFile {
@@ -74,7 +55,7 @@ struct PinnedHeader {
 }
 
 struct QuerySignals {
-    /// Identifiers on the cursor line, previous 4 lines, and Tree-sitter RootPath enclosing headers.
+    /// Identifiers on the cursor line, previous 4 lines, and enclosing scope headers.
     hot: HashSet<String>,
     /// Weighted term frequencies across the local cursor window + top import lines.
     weights: HashMap<String, f64>,
@@ -84,20 +65,18 @@ struct CandidateSource {
     display_path: String,
     language: String,
     content: String,
-    source: SnippetSource,
     weight: f64,
 }
 
-/// First-class cross-file context engine combining:
+/// Cross-file context engine combining:
 /// 0. Winc LSP-resolved exact typeDefinition / definition / hover signatures
-/// 1. IDF-calibrated AST symbol definition extraction (Tree-sitter + skeleton compression)
-/// 2. Okapi BM25 sliding-window retrieval across open tabs & local imports/siblings
-/// 3. Recent cross-file edit memory
-/// 4. Epoch-pinned prefix header so consecutive keystrokes keep byte-identical prefixes
-///    and hit DeepSeek's KV Context Cache (~50x cheaper input tokens).
+/// 1. IDF-calibrated symbol definition extraction with large-block skeleton compression
+/// 2. Okapi BM25 sliding-window retrieval across open tabs & workspace-bounded local imports
+/// 3. Epoch-pinned prefix header so consecutive keystrokes keep byte-identical prefixes
+///    and maximize provider KV Context Cache hits.
 pub struct ContextEngine {
     workspace_root: Option<PathBuf>,
-    recent_edits: VecDeque<RecentEdit>,
+    sensitive: SensitiveMatcher,
     lsp_defs: VecDeque<(LspDefinitionEntry, Instant)>,
     disk_cache: HashMap<PathBuf, CachedDiskFile>,
     cross_file_epoch: u64,
@@ -112,9 +91,10 @@ impl Default for ContextEngine {
 
 impl ContextEngine {
     pub fn new(workspace_root: Option<PathBuf>) -> Self {
+        let sensitive = SensitiveMatcher::new(workspace_root.clone());
         Self {
             workspace_root,
-            recent_edits: VecDeque::with_capacity(8),
+            sensitive,
             lsp_defs: VecDeque::with_capacity(16),
             disk_cache: HashMap::new(),
             cross_file_epoch: 0,
@@ -127,9 +107,31 @@ impl ContextEngine {
     }
 
     pub fn set_workspace_root(&mut self, root: Option<PathBuf>) {
-        self.workspace_root = root;
+        self.workspace_root = root.clone();
+        self.sensitive.set_workspace_root(root);
         self.disk_cache.clear();
         self.pinned = None;
+    }
+
+    /// Checks whether `.ghosttabignore` changed on disk; when rules change, immediately
+    /// invalidates pinned headers, cached disk reads, and bumps the cross-file epoch.
+    pub fn refresh_ignore_rules(&mut self, force: bool) -> bool {
+        let changed = if force {
+            self.sensitive.refresh_now()
+        } else {
+            self.sensitive.refresh_if_needed()
+        };
+        if changed {
+            self.disk_cache.clear();
+            self.bump_epoch();
+        }
+        changed
+    }
+
+    /// Returns `true` if `path` matches built-in sensitive rules or workspace `.ghosttabignore`.
+    pub fn is_path_sensitive(&mut self, path: &Path) -> bool {
+        self.refresh_ignore_rules(false);
+        self.sensitive.is_sensitive_cached(path)
     }
 
     pub fn bump_epoch(&mut self) {
@@ -166,6 +168,9 @@ impl ContextEngine {
         language_hint: &str,
         docs: &DocumentStore,
     ) -> Option<String> {
+        if self.is_path_sensitive(path) {
+            return None;
+        }
         let (text, lang) = if let Some((_, open)) = docs.iter().find(|(_, d)| {
             d.path.as_deref() == Some(path)
                 || d.path
@@ -183,61 +188,7 @@ impl ContextEngine {
             (content, lang)
         };
 
-        if let Some(ast_def) =
-            syntax::extract_ast_definition_at_line(&lang, &text, line_1based, MAX_DEF_LINES)
-        {
-            return Some(ast_def);
-        }
-        let lines: Vec<&str> = text.lines().collect();
-        let idx = line_1based.saturating_sub(1);
-        if idx >= lines.len() {
-            return None;
-        }
-        let end = capture_definition_end(&lines, idx, MAX_DEF_LINES);
-        Some(lines[idx..end].join("\n"))
-    }
-
-    pub fn record_edit(&mut self, doc: &DocumentState, line: usize) {
-        let total_lines = doc.rope.len_lines();
-        if total_lines == 0 {
-            return;
-        }
-        let line_idx = line.saturating_sub(1).min(total_lines - 1);
-        let start = line_idx.saturating_sub(5);
-        let end = (line_idx + 6).min(total_lines);
-        let start_char = doc.rope.line_to_char(start);
-        let end_char = if end < total_lines {
-            doc.rope.line_to_char(end)
-        } else {
-            doc.rope.len_chars()
-        };
-        let snippet = doc.rope.slice(start_char..end_char).to_string();
-        if snippet.trim().is_empty() {
-            return;
-        }
-
-        let display_path = doc.display_path(self.workspace_root.as_deref());
-        self.recent_edits
-            .retain(|e| !(e.document_id == doc.id && e.start_line.abs_diff(start + 1) <= 12));
-        if self.recent_edits.len() >= 6 {
-            self.recent_edits.pop_front();
-        }
-        self.recent_edits.push_back(RecentEdit {
-            document_id: doc.id,
-            display_path,
-            language: doc.language.clone(),
-            start_line: start + 1,
-            snippet,
-            at: Instant::now(),
-        });
-
-        if self
-            .pinned
-            .as_ref()
-            .is_some_and(|p| p.document_id != doc.id)
-        {
-            self.cross_file_epoch += 1;
-        }
+        syntax::extract_definition_at_line(&lang, &text, line_1based, MAX_DEF_LINES)
     }
 
     pub fn build_pinned_header(
@@ -251,6 +202,8 @@ impl ContextEngine {
         if budget_chars < 128 {
             return String::new();
         }
+
+        self.refresh_ignore_rules(false);
 
         let line_bucket = pos.line.saturating_sub(1) / PIN_LINE_BUCKET;
         let now = Instant::now();
@@ -288,7 +241,7 @@ impl ContextEngine {
         header_text
     }
 
-    /// Unified BM25 + IDF-calibrated AST definition + LSP retriever.
+    /// Unified BM25 + IDF-calibrated symbol definition + LSP retriever.
     pub fn retrieve_snippets(
         &mut self,
         current: &DocumentState,
@@ -313,14 +266,18 @@ impl ContextEngine {
             }
         }
 
+        self.refresh_ignore_rules(false);
         let mut sources: Vec<CandidateSource> = Vec::new();
 
         for (&other_id, other) in docs.iter() {
-            if other_id == current.id || !languages_compatible(&current.language, &other.language) {
+            if other_id == current.id
+                || other.rope.len_bytes() > MAX_OPEN_TAB_BYTES
+                || !languages_compatible(&current.language, &other.language)
+            {
                 continue;
             }
             if let Some(ref p) = other.path {
-                if is_sensitive_path(p) {
+                if self.sensitive.is_sensitive_cached(p) {
                     continue;
                 }
                 seen_paths.insert(p.clone());
@@ -333,7 +290,6 @@ impl ContextEngine {
                 display_path,
                 language: other.language.clone(),
                 content: other.rope.to_string(),
-                source: SnippetSource::OpenTab,
                 weight: 1.0,
             });
         }
@@ -343,6 +299,7 @@ impl ContextEngine {
                 current,
                 current_path,
                 self.workspace_root.as_deref(),
+                &self.sensitive,
             );
             for (import_path, is_direct_import) in imported_paths.into_iter().take(MAX_IMPORT_FILES)
             {
@@ -365,7 +322,6 @@ impl ContextEngine {
                         display_path,
                         language,
                         content: text,
-                        source: SnippetSource::ImportedFile,
                         weight,
                     });
                 }
@@ -455,12 +411,10 @@ impl ContextEngine {
                 end_line: entry.start_line + line_count - 1,
                 content: entry.content.clone(),
                 score: if is_hot { 100.0 } else { 40.0 },
-                source: SnippetSource::LspDef,
             });
         }
 
-        // Stage 1: Cheap line-level scan for hot/warm symbol definitions; lazily invoke
-        // Tree-sitter on the top winning definitions using each target file's own language.
+        // Stage 1: Line-level scan for hot/warm symbol definitions with skeleton extraction.
         struct DefHit {
             file_idx: usize,
             line_idx: usize,
@@ -513,17 +467,14 @@ impl ContextEngine {
 
         for hit in def_hits.into_iter().take(max_defs.max(4)) {
             let src = &sources[hit.file_idx];
-            let lines = &file_lines[hit.file_idx];
-            let content = syntax::extract_ast_definition_at_line(
+            let Some(content) = syntax::extract_definition_at_line(
                 &src.language,
                 &src.content,
                 hit.line_idx + 1,
                 MAX_DEF_LINES,
-            )
-            .unwrap_or_else(|| {
-                let end = capture_definition_end(lines, hit.line_idx, MAX_DEF_LINES);
-                lines[hit.line_idx..end].join("\n")
-            });
+            ) else {
+                continue;
+            };
             let end_line = hit.line_idx + content.lines().count().max(1);
             precision_defs.push(RetrievedSnippet {
                 display_path: src.display_path.clone(),
@@ -531,7 +482,6 @@ impl ContextEngine {
                 end_line,
                 content,
                 score: hit.score,
-                source: SnippetSource::SymbolDef,
             });
         }
 
@@ -581,42 +531,6 @@ impl ContextEngine {
                     end_line: e,
                     content: lines[(s - 1)..e].join("\n"),
                     score,
-                    source: src.source,
-                });
-            }
-        }
-
-        // Stage 3: Recent cross-file edits within the last 5 minutes.
-        let now = Instant::now();
-        for edit in &self.recent_edits {
-            if edit.document_id == current.id
-                || !languages_compatible(&current.language, &edit.language)
-                || now.duration_since(edit.at) > Duration::from_secs(300)
-            {
-                continue;
-            }
-            let mut tf: HashMap<&str, u32> = HashMap::new();
-            let mut len = 0usize;
-            for l in edit.snippet.lines() {
-                collect_query_ident_tf(l, &signals.weights, &mut tf, &mut len);
-            }
-            let dl_norm = K1 * (1.0 - B + B * (len.max(1) as f64 / avg_dl));
-            let mut score = 0.0f64;
-            for (&term, &count) in &tf {
-                if let Some(&tw) = signals.weights.get(term) {
-                    let tf_f = count as f64;
-                    score += tw * idf_of(term) * (tf_f * (K1 + 1.0)) / (tf_f + dl_norm);
-                }
-            }
-            if score >= 1.0 {
-                let line_count = edit.snippet.lines().count().max(1);
-                bm25_windows.push(RetrievedSnippet {
-                    display_path: edit.display_path.clone(),
-                    start_line: edit.start_line,
-                    end_line: edit.start_line + line_count - 1,
-                    content: edit.snippet.clone(),
-                    score: score * 1.25,
-                    source: SnippetSource::RecentEdit,
                 });
             }
         }
@@ -639,7 +553,7 @@ impl ContextEngine {
         let mut selected: Vec<RetrievedSnippet> = Vec::new();
         let mut used_chars = 0usize;
 
-        // Allocate up to 45% of character budget to exact LSP / AST definitions.
+        // Allocate up to 45% of character budget to exact LSP / symbol definitions.
         let def_budget = (budget_chars * 45 / 100).max(400).min(budget_chars);
         for cand in precision_defs {
             if selected.len() >= max_defs || used_chars >= def_budget {
@@ -704,7 +618,7 @@ impl ContextEngine {
     }
 
     fn read_disk_cached(&mut self, path: &Path) -> Option<String> {
-        if is_sensitive_path(path) {
+        if self.is_path_sensitive(path) {
             return None;
         }
         let meta = fs::metadata(path).ok()?;
@@ -755,15 +669,15 @@ fn extract_query_signals(doc: &DocumentState, pos: Position) -> QuerySignals {
     let hot_text = slice_lines(&doc.rope, hot_start, hot_end);
     collect_identifiers(&hot_text, &mut hot);
 
-    // 2. Continue-style Tree-sitter RootPath enclosing function/class/impl headers -> high weight (2.0x)
-    if doc.rope.len_bytes() <= 256 * 1024 {
-        let full = doc.rope.to_string();
-        let root_path_idents =
-            syntax::extract_root_path_identifiers(&doc.language, &full, pos.line);
-        for id in root_path_idents {
-            *weights.entry(id.clone()).or_insert(0.0) += 2.0;
-            hot.insert(id);
-        }
+    // 2. Enclosing function/class/impl headers (slice at most 250 lines above cursor) -> high weight (2.0x)
+    let scope_start = cursor_line.saturating_sub(250);
+    let scope_slice = slice_lines(&doc.rope, scope_start, (cursor_line + 1).min(total_lines));
+    let rel_cursor_line = cursor_line - scope_start + 1;
+    let root_path_idents =
+        syntax::extract_root_path_identifiers(&doc.language, &scope_slice, rel_cursor_line);
+    for id in root_path_idents {
+        *weights.entry(id.clone()).or_insert(0.0) += 2.0;
+        hot.insert(id);
     }
 
     for id in &hot {
@@ -853,7 +767,7 @@ mod tests {
     }
 
     #[test]
-    fn uses_target_file_language_for_tsx_ast_extraction() {
+    fn retrieves_definition_from_tsx_neighbor_tab() {
         let mut store = DocumentStore::default();
         let tsx_doc = make_doc(
             1,
@@ -928,5 +842,81 @@ mod tests {
         );
         assert!(!h1.is_empty());
         assert_eq!(h1, h2);
+    }
+
+    #[test]
+    fn sensitive_open_tab_never_leaks_into_cross_file_context() {
+        let mut store = DocumentStore::default();
+        let secret_doc = make_doc(
+            1,
+            "/repo/.env.local",
+            "shell",
+            "PROD_API_TOKEN=super-secret-value\n",
+        );
+        let app_doc = make_doc(2, "/repo/src/deploy.sh", "shell", "echo $PROD_API_TOKEN\n");
+        store.insert_state(secret_doc);
+        store.insert_state(app_doc.clone());
+
+        let mut engine = ContextEngine::new(Some(PathBuf::from("/repo")));
+        let snippets = engine.retrieve_snippets(
+            &app_doc,
+            Position {
+                line: 1,
+                column: 21,
+            },
+            &store,
+            2048,
+        );
+        assert!(
+            snippets
+                .iter()
+                .all(|s| !s.content.contains("super-secret-value")),
+            "sensitive open tab must never appear in cross-file context"
+        );
+    }
+
+    #[test]
+    fn ghosttabignore_update_invalidates_pinned_header() {
+        use crate::ignore::IGNORE_FILE_NAME;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("ghost_tab_ctx_ignore_{nanos}"));
+        fs::create_dir_all(&root).unwrap();
+
+        let helper_path = root.join("internal_billing.rs");
+        let app_path = root.join("app.rs");
+        let helper = make_doc(
+            1,
+            &helper_path.to_string_lossy(),
+            "rust",
+            "pub struct BillingVault {\n    pub account_id: u64,\n}\n",
+        );
+        let app = make_doc(
+            2,
+            &app_path.to_string_lossy(),
+            "rust",
+            "fn pay(v: &BillingVault) {\n    v.\n}\n",
+        );
+        let mut store = DocumentStore::default();
+        store.insert_state(helper);
+        store.insert_state(app.clone());
+
+        let mut engine = ContextEngine::new(Some(root.clone()));
+        let before =
+            engine.build_pinned_header(&app, Position { line: 2, column: 7 }, &store, 2048, false);
+        assert!(before.contains("BillingVault"));
+
+        // User adds `internal_billing.rs` to `.ghosttabignore` -> pinned header must invalidate.
+        fs::write(root.join(IGNORE_FILE_NAME), "internal_billing.rs\n").unwrap();
+        assert!(engine.refresh_ignore_rules(true));
+        let after =
+            engine.build_pinned_header(&app, Position { line: 2, column: 7 }, &store, 2048, false);
+        assert!(!after.contains("BillingVault"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

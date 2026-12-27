@@ -58,37 +58,6 @@ pub fn collect_query_ident_tf<'a>(
     }
 }
 
-/// Captures the ending line index (exclusive) of a definition starting at `start`
-/// as a fallback when no Tree-sitter grammar is available for the language.
-pub fn capture_definition_end(lines: &[&str], start: usize, max_lines: usize) -> usize {
-    let limit = (start + max_lines).min(lines.len());
-    let mut brace_depth = 0i32;
-    let mut saw_open_brace = false;
-    let mut end = start + 1;
-
-    for (offset, &line) in lines[start..limit].iter().enumerate() {
-        for ch in line.chars() {
-            if ch == '{' {
-                brace_depth += 1;
-                saw_open_brace = true;
-            } else if ch == '}' {
-                brace_depth -= 1;
-            }
-        }
-        end = start + offset + 1;
-        if saw_open_brace && brace_depth <= 0 {
-            break;
-        }
-        if !saw_open_brace && offset > 0 && line.trim().is_empty() {
-            break;
-        }
-        if !saw_open_brace && line.trim_end().ends_with(';') {
-            break;
-        }
-    }
-    end
-}
-
 /// Extracts `(symbol_name, is_type_def)` from a declaration line across
 /// Rust, TypeScript/JavaScript, Python, Go, and Java/C#.
 pub fn extract_defined_symbol(line: &str) -> Option<(&str, bool)> {
