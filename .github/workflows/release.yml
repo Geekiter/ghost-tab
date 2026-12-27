@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Verify Cargo.toml, plugin.json, and CHANGELOG.md
+      - name: Verify Cargo.toml, plugins/ghost-tab/plugin.json, and plugins/ghost-tab/CHANGELOG.md
         env:
           REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
@@ -36,42 +36,45 @@ jobs:
           cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
           cargo_ver = cargo["package"]["version"]
 
+          manifest_path = Path("plugins/ghost-tab/plugin.json")
+          changelog_path = Path("plugins/ghost-tab/CHANGELOG.md")
+
           # Validate plugin.json syntax with duplicate-key detection.
           def unique_keys(pairs):
               out = {}
               for k, v in pairs:
                   if k in out:
-                      raise SystemExit(f"Duplicate key in plugin.json: {k}")
+                      raise SystemExit(f"Duplicate key in {manifest_path}: {k}")
                   out[k] = v
               return out
 
           manifest = json.loads(
-              Path("plugin.json").read_text(encoding="utf-8"),
+              manifest_path.read_text(encoding="utf-8"),
               object_pairs_hook=unique_keys,
           )
           for field in ("id", "name", "version", "winc", "license", "main"):
               if field not in manifest:
-                  raise SystemExit(f"Missing required field in plugin.json: {field}")
+                  raise SystemExit(f"Missing required field in {manifest_path}: {field}")
 
           manifest_ver = manifest["version"]
           if cargo_ver != manifest_ver:
               raise SystemExit(
-                  f"Version mismatch: Cargo.toml is {cargo_ver} but plugin.json is {manifest_ver}."
+                  f"Version mismatch: Cargo.toml is {cargo_ver} but {manifest_path} is {manifest_ver}."
               )
 
           if ref.startswith("refs/tags/v"):
               tag_ver = ref_name.lstrip("v")
               if cargo_ver != tag_ver:
                   raise SystemExit(
-                      f"Version mismatch: Git tag is v{tag_ver} but Cargo.toml/plugin.json is {cargo_ver}. "
-                      "Bump Cargo.toml, plugin.json, and CHANGELOG.md before tagging."
+                      f"Version mismatch: Git tag is v{tag_ver} but Cargo.toml/{manifest_path} is {cargo_ver}. "
+                      f"Bump Cargo.toml, {manifest_path}, and {changelog_path} before tagging."
                   )
-              changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+              changelog = changelog_path.read_text(encoding="utf-8")
               if not re.search(rf"^##\s+{re.escape(tag_ver)}\b", changelog, re.M):
                   raise SystemExit(
-                      f"CHANGELOG.md is missing a '## {tag_ver}' section for tag {ref_name}."
+                      f"{changelog_path} is missing a '## {tag_ver}' section for tag {ref_name}."
                   )
-              print(f"Verified tag v{tag_ver} matches Cargo.toml, plugin.json, and CHANGELOG.md")
+              print(f"Verified tag v{tag_ver} matches Cargo.toml, {manifest_path}, and {changelog_path}")
           else:
               print(f"Non-tag dispatch (ref={ref}); validated version={cargo_ver}")
           PY
@@ -198,7 +201,7 @@ jobs:
               "windows-arm64",
           ]
 
-          manifest_path = Path("plugin.json")
+          manifest_path = Path("plugins/ghost-tab/plugin.json")
           manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
           binaries = {}
           checksum_lines = []
@@ -239,12 +242,12 @@ jobs:
       - name: Commit & push updated plugin.json to main
         run: |
           set -euo pipefail
-          if git diff --quiet plugin.json; then
-            echo "plugin.json already up to date"
+          if git diff --quiet plugins/ghost-tab/plugin.json; then
+            echo "plugins/ghost-tab/plugin.json already up to date"
           else
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add plugin.json
+            git add plugins/ghost-tab/plugin.json
             git commit -m "chore(release): update main.binaries checksums for ${GITHUB_REF_NAME}"
             git pull --rebase origin main
             git push origin HEAD:main

@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="./README.md">English</a> · <a href="./CHANGELOG.md">更新日志</a> · <a href="./CONTRIBUTING.md">贡献指南</a>
+  <a href="./README.md">English</a> · <a href="./plugins/ghost-tab/README.zh-CN.md">插件包文档</a> · <a href="./plugins/ghost-tab/CHANGELOG.md">更新日志</a> · <a href="./CONTRIBUTING.md">贡献指南</a>
 </p>
 
 ## 核心特性
@@ -65,7 +65,7 @@
 | `apiKey` | *（系统钥匙串）* | 通过 Winc `winc/getSecret` 安全保存在系统钥匙串中 |
 | `baseUrl` | `""` | 自定义接口地址或非默认 Ollama 地址 |
 | `model` | `""` | 可选覆盖默认模型（`custom` 模式必填） |
-| `contextSize` | `balanced` | `compact` / `balanced` / `large` 三档上下文与生成长度预设 |
+| `contextSize` | `balanced` | `compact` / `balanced` / `large` 三档上下文与最大补全长度预设 |
 | `multiline` | `true` | 在行尾或空行允许多行补全建议 |
 | `debounceMs` | `250` | 停止输入后等待发起补全的防抖时长（`50`–`3000` ms） |
 | `disabledLanguages` | `markdown,plaintext` | 逗号分隔的语言标识，自动补全将跳过这些语言 |

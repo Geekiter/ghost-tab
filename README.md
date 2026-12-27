@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="./README.zh-CN.md">中文文档</a> · <a href="./CHANGELOG.md">Changelog</a> · <a href="./CONTRIBUTING.md">Contributing</a>
+  <a href="./README.zh-CN.md">中文文档</a> · <a href="./plugins/ghost-tab/README.md">Plugin Package</a> · <a href="./plugins/ghost-tab/CHANGELOG.md">Changelog</a> · <a href="./CONTRIBUTING.md">Contributing</a>
 </p>
 
 ## Highlights
@@ -65,7 +65,7 @@ In Winc (`>= 0.4.0`):
 | `apiKey` | *(keychain)* | Stored securely in your system keychain via `winc/getSecret` |
 | `baseUrl` | `""` | Custom endpoint URL or non-default Ollama host |
 | `model` | `""` | Optional model override (required for `custom`) |
-| `contextSize` | `balanced` | `compact`, `balanced`, or `large` context & token budget preset |
+| `contextSize` | `balanced` | `compact`, `balanced`, or `large` context & max completion length preset |
 | `multiline` | `true` | Allow multi-line suggestions at line end or blank lines |
 | `debounceMs` | `250` | Typing pause before requesting completion (`50`–`3000` ms) |
 | `disabledLanguages` | `markdown,plaintext` | Comma-separated language IDs where auto-trigger is skipped |

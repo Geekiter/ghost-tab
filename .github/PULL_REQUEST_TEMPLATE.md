@@ -7,7 +7,7 @@
 - [ ] `cargo fmt --all -- --check`
 - [ ] `cargo clippy --all-targets -- -D warnings`
 - [ ] `cargo test`
-- [ ] `winc plugin check .` (if manifest/locales changed)
+- [ ] `winc plugin check plugins/ghost-tab` (if manifest/locales changed)
 
 ## Notes for Reviewers
 

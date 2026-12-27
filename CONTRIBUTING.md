@@ -8,19 +8,19 @@ Thank you for your interest in contributing to **GhostTab**!
 - **Build & load locally in Winc**:
   ```bash
   cargo build --release
-  mkdir -p .winc-bin
-  cp target/release/ghost-tab .winc-bin/ghost-tab
+  mkdir -p plugins/ghost-tab/.winc-bin
+  cp target/release/ghost-tab plugins/ghost-tab/.winc-bin/ghost-tab
   ```
-  *(On Windows, copy `target/release/ghost-tab.exe` to `.winc-bin/ghost-tab.exe`.)*
+  *(On Windows, copy `target/release/ghost-tab.exe` to `plugins/ghost-tab/.winc-bin/ghost-tab.exe`.)*
 
-  Then in Winc: **Settings → Plugins → Add Plugin → Load Development Plugin** and select this directory.
+  Then in Winc: **Settings → Plugins → Add Plugin → Load Development Plugin** and select `plugins/ghost-tab`.
 
 - **Run all quality checks before opening a PR**:
   ```bash
   cargo fmt --all -- --check
   cargo clippy --all-targets -- -D warnings
   cargo test
-  winc plugin check .   # when Winc CLI is installed
+  winc plugin check plugins/ghost-tab   # when Winc CLI is installed
   ```
 
 ## Codebase Layout
@@ -52,10 +52,10 @@ src/
 
 ## Release Checklist (Maintainers)
 
-1. Bump `version` in `Cargo.toml` and `plugin.json` together, and add a matching `## <version>` section in `CHANGELOG.md`.
-2. Verify `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build --release`, and `winc plugin check .` all pass.
-3. Push `main` and push tag `v<version>`. The `Release` workflow verifies tag / `Cargo.toml` / `plugin.json` / `CHANGELOG.md` parity, builds all 6 platform binaries (`macos-arm64`, `macos-x64`, `linux-x64`, `linux-arm64`, `windows-x64`, `windows-arm64`), publishes the GitHub Release, and commits the synced `plugin.json` checksums back to `main`.
-4. When submitting/updating the plugin in `winc-registry`, pin the **post-sync commit SHA** printed in the workflow summary (so `plugin.json` already contains the matching `v<version>` `main.binaries` checksums).
+1. Bump `version` in `Cargo.toml` and `plugins/ghost-tab/plugin.json` together, and add a matching `## <version>` section in `plugins/ghost-tab/CHANGELOG.md`.
+2. Verify `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build --release`, and `winc plugin check plugins/ghost-tab` all pass.
+3. Push `main` and push tag `v<version>`. The `Release` workflow verifies tag / `Cargo.toml` / `plugins/ghost-tab/plugin.json` / `plugins/ghost-tab/CHANGELOG.md` parity, builds all 6 platform binaries (`macos-arm64`, `macos-x64`, `linux-x64`, `linux-arm64`, `windows-x64`, `windows-arm64`), publishes the GitHub Release, and commits the synced `plugins/ghost-tab/plugin.json` checksums back to `main`.
+4. When submitting/updating the plugin in `winc-registry`, pin `path = "plugins/ghost-tab"` and the **post-sync commit SHA** printed in the workflow summary (so `plugins/ghost-tab/plugin.json` already contains the matching `v<version>` `main.binaries` checksums).
 
 ## Pull Request Checklist
 
