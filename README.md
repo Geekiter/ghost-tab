@@ -27,7 +27,10 @@
 
 In Winc (`>= 0.4.0`):
 
-1. Open **Settings → Plugins → Browse**, search for **GhostTab**, and click **Install** *(or choose **Add Plugin → Install from Git** with `https://github.com/hyj0824/ghost-tab`)*.
+1. Open **Settings → Plugins → Add Plugin → Install from Git** and enter:
+   ```text
+   https://github.com/hyj0824/ghost-tab
+   ```
 2. Approve the requested permissions (`file`, `edit`, and `.winc-bin/ghost-tab`). Winc automatically downloads and verifies the prebuilt binary for your platform.
 3. Open **GhostTab** settings and enter your API Key (**DeepSeek** / **Codestral**), or switch **Provider** to **Ollama (Local)** for 100% offline use.
 

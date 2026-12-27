@@ -5,8 +5,8 @@
 ### Highlights
 - **Lean, Pure-Rust Engine**: Replaced the 5 bundled Tree-sitter C grammar dependencies (`src/syntax.rs`) with a lightweight, zero-C-grammar universal scope/definition extractor (~4x faster cross-file retrieval, ~50% smaller binary, uniform support across all languages) and removed the internal benchmark sub-crate from the plugin repository.
 - **Per-Project `.ghosttabignore` & Smarter Privacy**: Added gitignore-style `.ghosttabignore` support with hot reload and immediate cache/pinned-header invalidation. Narrowed built-in keyword blocking to config/data/script files so normal source files like `src/secret_manager.rs` are not falsely locked out.
-- **Streamlined Settings & Runtime i18n**: Simplified settings from 13 raw knobs to 8 controls with 3-tier `contextSize` presets (`compact` / `balanced` / `large`), localized `optionLabels`, runtime `zh-CN` / `en-US` status bar & notices driven by Winc's `locale`, and macOS `Option` shortcut labels.
-- **Linux ARM64 Support**: Added `linux-arm64` to the automated cross-platform release matrix alongside `macos-arm64`, `macos-x64`, `linux-x64`, and `windows-x64`.
+- **Streamlined Settings & Runtime i18n**: Simplified settings from 13 raw knobs to 8 controls with 3-tier `contextSize` presets (`compact` / `balanced` / `large`, `max_tokens` `128 / 256 / 512`), localized `optionLabels`, runtime `zh-CN` / `en-US` status bar & notices driven by Winc's `locale`, and macOS `Option` shortcut labels.
+- **Full 6-Platform Native Binaries**: Added `linux-arm64` and `windows-arm64` to the automated cross-platform release matrix alongside `macos-arm64`, `macos-x64`, `linux-x64`, and `windows-x64` (built on Ubuntu 22.04 and macOS 12 deployment target for wide compatibility).
 
 ### Fixes & Improvements
 - Fixed stale partial ghost text remaining visible if final completion cleanup/truncation produces an empty result.

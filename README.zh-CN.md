@@ -27,7 +27,10 @@
 
 在 Winc（`>= 0.4.0`）中：
 
-1. 打开 **设置 → 插件 → 浏览**，搜索 **GhostTab** 并点击安装*（或选择 **添加插件 → 从 Git 安装**，输入 `https://github.com/hyj0824/ghost-tab`）*。
+1. 打开 **设置 → 插件 → 添加插件 → 从 Git 安装**，输入：
+   ```text
+   https://github.com/hyj0824/ghost-tab
+   ```
 2. 批准所需权限（`file`、`edit` 与 `.winc-bin/ghost-tab`），Winc 会自动下载并校验对应平台的预编译程序。
 3. 打开 **GhostTab** 设置，填入 API Key（**DeepSeek** / **Mistral Codestral**），或将 **服务商** 切换为 **Ollama（本地）** 离线使用。
 

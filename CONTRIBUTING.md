@@ -54,7 +54,7 @@ src/
 
 1. Bump `version` in `Cargo.toml` and `plugin.json` together, and add a matching `## <version>` section in `CHANGELOG.md`.
 2. Verify `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build --release`, and `winc plugin check .` all pass.
-3. Push `main` and push tag `v<version>`. The `Release` workflow verifies tag / `Cargo.toml` / `plugin.json` / `CHANGELOG.md` parity, builds all 5 platform binaries (`macos-arm64`, `macos-x64`, `linux-x64`, `linux-arm64`, `windows-x64`), publishes the GitHub Release, and commits the synced `plugin.json` checksums back to `main`.
+3. Push `main` and push tag `v<version>`. The `Release` workflow verifies tag / `Cargo.toml` / `plugin.json` / `CHANGELOG.md` parity, builds all 6 platform binaries (`macos-arm64`, `macos-x64`, `linux-x64`, `linux-arm64`, `windows-x64`, `windows-arm64`), publishes the GitHub Release, and commits the synced `plugin.json` checksums back to `main`.
 4. When submitting/updating the plugin in `winc-registry`, pin the **post-sync commit SHA** printed in the workflow summary (so `plugin.json` already contains the matching `v<version>` `main.binaries` checksums).
 
 ## Pull Request Checklist
