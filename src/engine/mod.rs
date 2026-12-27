@@ -37,8 +37,8 @@ const TRANSIENT_ERROR_COOLDOWN: Duration = Duration::from_secs(15);
 const API_KEY_RECHECK_COOLDOWN: Duration = Duration::from_secs(2);
 /// Background poll interval and bounded tick count so filling `apiKey` in Settings updates the
 /// status bar automatically even when Winc does not emit `winc/settingsChanged` for secrets.
-const API_KEY_POLL_INTERVAL: Duration = Duration::from_secs(2);
-const API_KEY_POLL_MAX_TICKS: u8 = 30;
+const API_KEY_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const API_KEY_POLL_MAX_TICKS: u8 = 60;
 
 #[derive(Debug, Clone)]
 struct CursorState {
