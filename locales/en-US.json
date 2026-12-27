@@ -17,7 +17,7 @@
   "setting.model.description": "Optional override (defaults: deepseek-flash / codestral-latest / qwen2.5-coder:7b). Required for Custom.",
   "setting.model.placeholder": "Auto",
   "setting.contextSize.title": "Context Size",
-  "setting.contextSize.description": "Balances completion quality, latency, and token usage.",
+  "setting.contextSize.description": "Controls context window and max completion length.",
   "setting.contextSize.option.compact": "Compact (faster, lower token usage, great for local models)",
   "setting.contextSize.option.balanced": "Balanced (default)",
   "setting.contextSize.option.large": "Large (more cross-file context)",

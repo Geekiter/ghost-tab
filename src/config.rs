@@ -94,9 +94,9 @@ impl ContextSize {
     /// Returns `(prefix_chars, suffix_chars, cross_file_chars, max_tokens)` for this preset.
     pub fn budgets(self) -> (usize, usize, usize, u32) {
         match self {
-            Self::Compact => (3072, 768, 1536, 96),
-            Self::Balanced => (8192, 2048, 4096, 128),
-            Self::Large => (16384, 4096, 8192, 256),
+            Self::Compact => (3072, 768, 1536, 128),
+            Self::Balanced => (8192, 2048, 4096, 256),
+            Self::Large => (16384, 4096, 8192, 512),
         }
     }
 }
@@ -254,7 +254,7 @@ mod tests {
         assert_eq!(cfg.prefix_chars(), 16384);
         assert_eq!(cfg.suffix_chars(), 4096);
         assert_eq!(cfg.cross_file_chars(), 8192);
-        assert_eq!(cfg.max_tokens(), 256);
+        assert_eq!(cfg.max_tokens(), 512);
         assert_eq!(cfg.debounce_ms, 50);
         assert!(!cfg.multiline);
         assert!(cfg.is_language_disabled("markdown"));
@@ -311,6 +311,14 @@ mod tests {
         assert_eq!(compact.prefix_chars(), 3072);
         assert_eq!(compact.suffix_chars(), 768);
         assert_eq!(compact.cross_file_chars(), 1536);
-        assert_eq!(compact.max_tokens(), 96);
+        assert_eq!(compact.max_tokens(), 128);
+
+        let balanced = PluginConfig::default();
+        assert_eq!(balanced.context_size, ContextSize::Balanced);
+        assert_eq!(balanced.max_tokens(), 256);
+
+        let large = PluginConfig::from_settings(&json!({ "contextSize": "large" }));
+        assert_eq!(large.context_size, ContextSize::Large);
+        assert_eq!(large.max_tokens(), 512);
     }
 }

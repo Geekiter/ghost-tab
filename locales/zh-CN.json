@@ -17,7 +17,7 @@
   "setting.model.description": "留空使用默认模型（deepseek-flash / codestral-latest / qwen2.5-coder:7b）；自定义服务必填。",
   "setting.model.placeholder": "自动",
   "setting.contextSize.title": "上下文长度",
-  "setting.contextSize.description": "在补全质量、延迟与 Token 消耗间平衡。",
+  "setting.contextSize.description": "控制上下文窗口与最大补全长度，在质量、延迟与 Token 消耗间平衡。",
   "setting.contextSize.option.compact": "精简（更快、省 Token，适合本地模型）",
   "setting.contextSize.option.balanced": "均衡（默认）",
   "setting.contextSize.option.large": "丰富（更多跨文件上下文）",
