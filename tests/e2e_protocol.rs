@@ -156,6 +156,7 @@ async fn e2e_ghost_tab_cross_file_fim_prefix_eating_and_sensitive_guard() {
         m.get("method").and_then(Value::as_str) == Some("winc/getSecret")
     })
     .await;
+    assert_eq!(secret_req["params"]["key"], "customApiKey");
     write_frame(
         &mut stdin,
         &json!({
@@ -349,6 +350,10 @@ async fn e2e_ollama_ndjson_streaming_and_status_toggle() {
                 req_text.starts_with("POST /api/generate HTTP/1.1"),
                 "expected Ollama /api/generate request, got: {req_text}"
             );
+            assert!(
+                !req_text.to_ascii_lowercase().contains("authorization:"),
+                "Ollama must never receive an Authorization header: {req_text}"
+            );
             let ndjson = concat!(
                 "HTTP/1.1 200 OK\r\n",
                 "Content-Type: application/x-ndjson\r\n",
@@ -392,15 +397,17 @@ async fn e2e_ollama_ndjson_streaming_and_status_toggle() {
     )
     .await;
 
-    let secret_req = read_until(&mut stdout, |m| {
-        m.get("method").and_then(Value::as_str) == Some("winc/getSecret")
+    // Ollama must NEVER query winc/getSecret; wait for initial status instead.
+    let status_msg = read_until(&mut stdout, |m| {
+        assert_ne!(
+            m.get("method").and_then(Value::as_str),
+            Some("winc/getSecret"),
+            "Ollama must never call winc/getSecret"
+        );
+        m.get("method").and_then(Value::as_str) == Some("winc/setStatus")
     })
     .await;
-    write_frame(
-        &mut stdin,
-        &json!({ "jsonrpc": "2.0", "id": secret_req["id"], "result": { "value": "" } }),
-    )
-    .await;
+    assert_eq!(status_msg["params"]["text"], "GhostTab");
 
     write_frame(
         &mut stdin,

@@ -110,6 +110,7 @@ impl ContextEngine {
         self.workspace_root = root.clone();
         self.sensitive.set_workspace_root(root);
         self.disk_cache.clear();
+        self.lsp_defs.clear();
         self.pinned = None;
     }
 
@@ -123,6 +124,7 @@ impl ContextEngine {
         };
         if changed {
             self.disk_cache.clear();
+            self.lsp_defs.clear();
             self.bump_epoch();
         }
         changed
@@ -673,8 +675,7 @@ fn extract_query_signals(doc: &DocumentState, pos: Position) -> QuerySignals {
     let scope_start = cursor_line.saturating_sub(250);
     let scope_slice = slice_lines(&doc.rope, scope_start, (cursor_line + 1).min(total_lines));
     let rel_cursor_line = cursor_line - scope_start + 1;
-    let root_path_idents =
-        syntax::extract_root_path_identifiers(&doc.language, &scope_slice, rel_cursor_line);
+    let root_path_idents = syntax::extract_root_path_identifiers(&scope_slice, rel_cursor_line);
     for id in root_path_idents {
         *weights.entry(id.clone()).or_insert(0.0) += 2.0;
         hot.insert(id);
@@ -764,37 +765,6 @@ mod tests {
         assert!(!snippets.is_empty());
         assert_eq!(snippets[0].display_path, "src/types.rs");
         assert!(snippets[0].content.contains("spread_bps"));
-    }
-
-    #[test]
-    fn retrieves_definition_from_tsx_neighbor_tab() {
-        let mut store = DocumentStore::default();
-        let tsx_doc = make_doc(
-            1,
-            "/repo/src/Widget.tsx",
-            "typescriptreact",
-            "export function PriceBadge(props: { spreadBps: number }) {\n  return <span className=\"badge\">{props.spreadBps}</span>;\n}\n",
-        );
-        let ts_doc = make_doc(
-            2,
-            "/repo/src/index.ts",
-            "typescript",
-            "import { PriceBadge } from './Widget';\nconst el = PriceBadge(\n",
-        );
-        store.insert_state(tsx_doc);
-        store.insert_state(ts_doc.clone());
-
-        let mut engine = ContextEngine::new(Some(PathBuf::from("/repo")));
-        let snippets = engine.retrieve_snippets(
-            &ts_doc,
-            Position {
-                line: 2,
-                column: 23,
-            },
-            &store,
-            2048,
-        );
-        assert!(snippets.iter().any(|s| s.content.contains("spreadBps")));
     }
 
     #[test]

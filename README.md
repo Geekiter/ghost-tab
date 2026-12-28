@@ -62,7 +62,7 @@ In Winc (`>= 0.4.0`):
 | Setting | Default | Description |
 | --- | --- | --- |
 | `provider` | `deepseek` | Completion backend (`deepseek`, `codestral`, `ollama`, `custom`) |
-| `apiKey` | *(keychain)* | Stored securely in your system keychain via `winc/getSecret` |
+| `deepseekApiKey` / `codestralApiKey` / `customApiKey` | *(keychain)* | Stored separately per provider in your system keychain via `winc/getSecret` (only the active provider's field is shown; Ollama never reads or sends an API key) |
 | `baseUrl` | `""` | Custom endpoint URL or non-default Ollama host |
 | `model` | `""` | Optional model override (required for `custom`) |
 | `contextSize` | `balanced` | `compact`, `balanced`, or `large` context & max completion length preset |
@@ -80,7 +80,7 @@ In Winc (`>= 0.4.0`):
 
 ### Built-in Sensitive File Protection
 
-GhostTab automatically skips sensitive paths across all code paths (active editing, open tabs, workspace-bounded local imports, and LSP definition reads):
+GhostTab automatically skips sensitive paths across all code paths (active editing, open tabs, workspace-bounded local imports, and LSP definition/hover lookups — if an LSP definition points to a protected or ignored file, hover fallback is also skipped):
 
 - `.env`, `.env.*`, `*.env`, `.envrc`, `.npmrc`, `.netrc`, `.pypirc`
 - Private keys & certificates (`id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`, `*.pem`, `*.key`, `*.p8`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.kdbx`, `*.crt`, `*.der`)

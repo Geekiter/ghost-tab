@@ -91,16 +91,42 @@
         ]
       },
       {
-        "key": "apiKey",
+        "key": "deepseekApiKey",
         "title": "%setting.apiKey.title%",
-        "description": "%setting.apiKey.description%",
+        "description": "%setting.deepseekApiKey.description%",
         "type": "secret",
         "placeholder": "%setting.apiKey.placeholder%",
         "when": {
           "settings": {
             "provider": [
-              "deepseek",
-              "codestral",
+              "deepseek"
+            ]
+          }
+        }
+      },
+      {
+        "key": "codestralApiKey",
+        "title": "%setting.apiKey.title%",
+        "description": "%setting.codestralApiKey.description%",
+        "type": "secret",
+        "placeholder": "%setting.apiKey.placeholder%",
+        "when": {
+          "settings": {
+            "provider": [
+              "codestral"
+            ]
+          }
+        }
+      },
+      {
+        "key": "customApiKey",
+        "title": "%setting.apiKey.title%",
+        "description": "%setting.customApiKey.description%",
+        "type": "secret",
+        "placeholder": "%setting.apiKey.placeholder%",
+        "when": {
+          "settings": {
+            "provider": [
               "custom"
             ]
           }

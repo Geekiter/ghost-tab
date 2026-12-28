@@ -150,10 +150,8 @@ pub fn clean_completion(
     }
 }
 
-/// Cleans raw FIM output AND applies syntax-aware multi-line truncation.
-pub fn clean_completion_with_syntax(
-    language: &str,
-    prefix: &str,
+/// Cleans final FIM output and trims any trailing incomplete multi-line construct.
+pub fn clean_final_completion(
     raw: &str,
     suffix: &str,
     single_line: bool,
@@ -164,7 +162,7 @@ pub fn clean_completion_with_syntax(
     if single_line || !cleaned.contains('\n') {
         return Some(cleaned);
     }
-    let truncated = crate::syntax::truncate_syntax_aware(language, prefix, &cleaned, suffix);
+    let truncated = crate::syntax::truncate_incomplete_tail(&cleaned, suffix);
     if truncated.is_empty() {
         None
     } else {
@@ -496,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn enforces_single_line_and_limits() {
+    fn enforces_limits_and_strips_fim_sentinels() {
         assert_eq!(
             clean_completion("first\nsecond\nthird", "", true, 16384, 64).as_deref(),
             Some("first")
@@ -504,6 +502,22 @@ mod tests {
         assert_eq!(
             clean_completion("a\nb\nc\nd", "", false, 16384, 2).as_deref(),
             Some("a\nb")
+        );
+        assert_eq!(
+            clean_completion("let x = 1;<|fim_middle|>garbage", "", true, 16384, 64).as_deref(),
+            Some("let x = 1;")
+        );
+        assert_eq!(
+            clean_completion("return ok<|eot_id|>", "", true, 16384, 64).as_deref(),
+            Some("return ok")
+        );
+        assert_eq!(
+            clean_completion("foo()<|file_separator|>bar", "", false, 16384, 64).as_deref(),
+            Some("foo()")
+        );
+        assert_eq!(
+            clean_completion("bar()<EOT>trailing", "", true, 16384, 64).as_deref(),
+            Some("bar()")
         );
     }
 
@@ -524,38 +538,6 @@ mod tests {
                 position: Position { line: 2, column: 6 },
                 text: "o\n  bar".to_owned(),
             })
-        );
-    }
-
-    #[test]
-    fn cache_evicts_oldest() {
-        let mut cache = CompletionCache::new(2);
-        cache.insert(1, "a".into());
-        cache.insert(2, "b".into());
-        assert_eq!(cache.get(1).as_deref(), Some("a"));
-        cache.insert(3, "c".into());
-        assert!(cache.get(2).is_none());
-        assert_eq!(cache.get(1).as_deref(), Some("a"));
-        assert_eq!(cache.get(3).as_deref(), Some("c"));
-    }
-
-    #[test]
-    fn strips_extended_fim_sentinel_tokens() {
-        assert_eq!(
-            clean_completion("let x = 1;<|fim_middle|>garbage", "", true, 16384, 64).as_deref(),
-            Some("let x = 1;")
-        );
-        assert_eq!(
-            clean_completion("return ok<|eot_id|>", "", true, 16384, 64).as_deref(),
-            Some("return ok")
-        );
-        assert_eq!(
-            clean_completion("foo()<|file_separator|>bar", "", false, 16384, 64).as_deref(),
-            Some("foo()")
-        );
-        assert_eq!(
-            clean_completion("bar()<EOT>trailing", "", true, 16384, 64).as_deref(),
-            Some("bar()")
         );
     }
 

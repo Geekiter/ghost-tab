@@ -1,63 +1,146 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use crate::fim::{FimClient, FimError, FimResponse, TokenUsage};
+use crate::fim::{FimClient, FimError, FimResponse};
 use crate::ignore::IGNORE_FILE_NAME;
 use crate::rpc::{Position, RpcSender};
 
-use super::{Engine, PendingRpcEntry, PendingRpcRequest, WorkerEvent, PENDING_RPC_TTL, STATUS_ID};
+use super::{Engine, ErrorBackoff, ErrorState, WorkerEvent, STATUS_ID};
 
-fn make_engine() -> (
-    Engine,
-    mpsc::UnboundedReceiver<Value>,
-    mpsc::UnboundedReceiver<WorkerEvent>,
-) {
-    let (out_tx, out_rx) = mpsc::unbounded_channel();
-    let (worker_tx, worker_rx) = mpsc::unbounded_channel();
-    let engine = Engine::new(
-        RpcSender::new(out_tx),
-        FimClient::new().expect("http client"),
-        worker_tx,
-    );
-    (engine, out_rx, worker_rx)
+struct Harness {
+    engine: Engine,
+    out_rx: mpsc::UnboundedReceiver<Value>,
+    _worker_rx: mpsc::UnboundedReceiver<WorkerEvent>,
 }
 
-fn drain_messages(rx: &mut mpsc::UnboundedReceiver<Value>) -> Vec<Value> {
-    let mut out = Vec::new();
-    while let Ok(msg) = rx.try_recv() {
-        out.push(msg);
+impl Harness {
+    fn new() -> Self {
+        let (out_tx, out_rx) = mpsc::unbounded_channel();
+        let (worker_tx, worker_rx) = mpsc::unbounded_channel();
+        let engine = Engine::new(
+            RpcSender::new(out_tx),
+            FimClient::new().expect("http client"),
+            worker_tx,
+        );
+        Self {
+            engine,
+            out_rx,
+            _worker_rx: worker_rx,
+        }
     }
-    out
+
+    fn send(&mut self, msg: Value) {
+        self.engine.handle_message(msg);
+    }
+
+    fn notify(&mut self, method: &str, params: Value) {
+        self.send(json!({ "jsonrpc": "2.0", "method": method, "params": params }));
+    }
+
+    fn reply(&mut self, id: u64, result: Value) {
+        self.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+    }
+
+    fn drain(&mut self) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Ok(msg) = self.out_rx.try_recv() {
+            out.push(msg);
+        }
+        out
+    }
+
+    fn init(&mut self, settings: Value, workspace: Option<&Path>) -> Vec<Value> {
+        let mut params = json!({
+            "capabilities": { "revision": 47 },
+            "settings": settings,
+        });
+        if let Some(ws) = workspace {
+            params["workspace"] = json!(ws.to_string_lossy());
+        }
+        self.notify("winc/initialize", params);
+        self.drain()
+    }
+
+    fn open_doc(&mut self, id: u64, path: &str, language: &str, text: &str) -> Vec<Value> {
+        let name = Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(path);
+        self.notify(
+            "winc/documentOpened",
+            json!({
+                "document": id,
+                "revision": 1,
+                "name": name,
+                "path": path,
+                "language": language,
+                "readOnly": false,
+                "text": text,
+            }),
+        );
+        self.drain()
+    }
+
+    fn insert_at(&mut self, doc: u64, base: u64, line: usize, col: usize, text: &str) {
+        self.notify(
+            "winc/documentChanged",
+            json!({
+                "document": doc,
+                "revision": base + 1,
+                "baseRevision": base,
+                "changes": [{
+                    "start": { "line": line, "column": col },
+                    "end": { "line": line, "column": col },
+                    "text": text,
+                }]
+            }),
+        );
+    }
+
+    fn click_status(&mut self) -> Vec<Value> {
+        self.notify("winc/statusClicked", json!({ "id": STATUS_ID }));
+        self.drain()
+    }
+
+    fn attach_lsp(&mut self, doc_id: u64, path: &str, language: &str, text: &str) {
+        let msgs = self.open_doc(doc_id, path, language, text);
+        let id = find_req_id(&msgs, "winc/lspServers").expect("winc/lspServers");
+        self.reply(
+            id,
+            json!({ "servers": [{ "name": "test-lsp", "encoding": "utf-16" }] }),
+        );
+        let _ = self.drain();
+    }
+
+    fn prefetch_lsp(&mut self, doc_id: u64, pos: Position) -> (u64, u64) {
+        self.engine.prefetch_lsp_context(doc_id, 1, pos);
+        let reqs = self.drain();
+        let td_id = find_lsp_id(&reqs, "textDocument/typeDefinition").expect("typeDefinition");
+        let def_id = find_lsp_id(&reqs, "textDocument/definition").expect("definition");
+        (td_id, def_id)
+    }
 }
 
-fn init_and_open_doc(engine: &mut Engine, out_rx: &mut mpsc::UnboundedReceiver<Value>) {
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/initialize",
-        "params": {
-            "capabilities": { "revision": 47 },
-            "settings": { "provider": "ollama" }
-        }
-    }));
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/documentOpened",
-        "params": {
-            "document": 1,
-            "revision": 1,
-            "name": "demo.rs",
-            "path": "/repo/src/demo.rs",
-            "language": "rust",
-            "readOnly": false,
-            "text": "fn f() {\n    \n}\n"
-        }
-    }));
-    let _ = drain_messages(out_rx);
+fn find_req_id(msgs: &[Value], method: &str) -> Option<u64> {
+    msgs.iter()
+        .find(|m| m["method"] == method)
+        .and_then(|m| m["id"].as_u64())
+}
+
+fn find_lsp_id(msgs: &[Value], lsp_method: &str) -> Option<u64> {
+    msgs.iter()
+        .find(|m| m["params"]["method"] == lsp_method)
+        .and_then(|m| m["id"].as_u64())
+}
+
+fn has_status(msgs: &[Value], text: &str) -> bool {
+    msgs.iter()
+        .any(|m| m["method"] == "winc/setStatus" && m["params"]["text"] == text)
 }
 
 fn make_temp_dir(label: &str) -> PathBuf {
@@ -70,867 +153,349 @@ fn make_temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-#[tokio::test]
-async fn exit_notification_sets_graceful_shutdown_flag() {
-    let (mut engine, _out_rx, _worker_rx) = make_engine();
-    assert!(!engine.should_exit());
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/exit",
-        "params": {}
-    }));
-    assert!(engine.should_exit());
+fn file_uri(path: &Path) -> String {
+    format!("file://{}", path.to_string_lossy().replace('\\', "/"))
 }
 
 #[tokio::test]
-async fn lsp_servers_negative_cache_prevents_keystroke_spam() {
-    let (mut engine, mut out_rx, _worker_rx) = make_engine();
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/initialize",
-        "params": {
-            "capabilities": { "revision": 47 },
-            "settings": { "provider": "ollama" }
-        }
-    }));
-    let _ = drain_messages(&mut out_rx);
-
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/documentOpened",
-        "params": {
-            "document": 1,
-            "revision": 1,
-            "name": "notes.rs",
-            "language": "rust",
-            "readOnly": false,
-            "text": "let x = foo.\n"
-        }
-    }));
-    let open_msgs = drain_messages(&mut out_rx);
-    let lsp_req_id = open_msgs
+async fn provider_switch_isolates_secrets_and_rejects_stale_replies() {
+    let mut h = Harness::new();
+    let init = h.init(json!({ "provider": "deepseek" }), None);
+    let ds_req = init
         .iter()
-        .find(|m| m.get("method").and_then(Value::as_str) == Some("winc/lspServers"))
-        .unwrap()["id"]
-        .as_u64()
+        .find(|m| m["method"] == "winc/getSecret")
         .unwrap();
+    assert_eq!(ds_req["params"]["key"], "deepseekApiKey");
+    h.reply(
+        ds_req["id"].as_u64().unwrap(),
+        json!({ "value": "sk-deepseek" }),
+    );
+    assert_eq!(h.engine.effective_api_key().as_deref(), Some("sk-deepseek"));
+    let _ = h.drain();
 
-    // Editor reports no LSP servers attached.
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "id": lsp_req_id,
-        "result": { "servers": [] }
-    }));
+    // Queue another DeepSeek secret lookup, then switch to Custom BEFORE it replies.
+    h.engine.request_api_key(false, None);
+    let stale_ds_id = find_req_id(&h.drain(), "winc/getSecret").unwrap();
 
-    // Subsequent keystrokes must NOT re-query `winc/lspServers` during the cooldown window.
-    engine.prefetch_lsp_context(
-        1,
+    h.notify(
+        "winc/settingsChanged",
+        json!({ "settings": {
+            "provider": "custom",
+            "baseUrl": "https://other.example/v1",
+            "model": "other"
+        }}),
+    );
+    assert_eq!(h.engine.effective_api_key(), None);
+    let switch = h.drain();
+    let custom_req = switch
+        .iter()
+        .find(|m| m["method"] == "winc/getSecret")
+        .unwrap();
+    assert_eq!(custom_req["params"]["key"], "customApiKey");
+
+    // Delayed DeepSeek reply must be ignored.
+    h.reply(stale_ds_id, json!({ "value": "sk-deepseek" }));
+    assert_eq!(h.engine.effective_api_key(), None);
+
+    // Ollama must never query keychain or retain a key; Codestral uses its own slot.
+    h.notify(
+        "winc/settingsChanged",
+        json!({ "settings": { "provider": "ollama" } }),
+    );
+    assert!(h.drain().iter().all(|m| m["method"] != "winc/getSecret"));
+    assert_eq!(h.engine.effective_api_key(), None);
+
+    h.notify(
+        "winc/settingsChanged",
+        json!({ "settings": { "provider": "codestral" } }),
+    );
+    let codestral_req = h
+        .drain()
+        .into_iter()
+        .find(|m| m["method"] == "winc/getSecret")
+        .unwrap();
+    assert_eq!(codestral_req["params"]["key"], "codestralApiKey");
+}
+
+#[tokio::test]
+async fn api_key_recovers_via_poll_status_click_and_after_401() {
+    let mut h = Harness::new();
+    let init = h.init(json!({ "provider": "deepseek" }), None);
+    let id = find_req_id(&init, "winc/getSecret").unwrap();
+    h.reply(id, json!({ "value": "" }));
+    assert!(has_status(&h.drain(), "GhostTab: No Key"));
+    assert!(h.engine.next_wake_deadline().is_some());
+
+    // Clicking "No Key" re-queries keychain and recovers cleanly without a stale notice.
+    let recheck_id = find_req_id(&h.click_status(), "winc/getSecret").unwrap();
+    h.reply(recheck_id, json!({ "value": "sk-wrong" }));
+    let msgs = h.drain();
+    assert!(has_status(&msgs, "GhostTab"));
+    assert!(msgs.iter().all(|m| m["method"] != "winc/notify"));
+    assert!(h.engine.api_key_poll_deadline.is_none());
+
+    // 401 arms poll again; replacing the key via poll tick clears backoff automatically.
+    h.engine.in_flight_seq = 1;
+    h.engine.handle_worker_event(WorkerEvent::Done {
+        seq: 1,
+        document: 1,
+        revision: 1,
+        position: Position { line: 1, column: 1 },
+        suffix: String::new(),
+        single_line: true,
+        cache_key: 1,
+        result: Err(FimError::Unauthorized("bad key".into())),
+    });
+    let _ = h.drain();
+    assert!(h.engine.api_key_poll_deadline.is_some());
+
+    h.engine.api_key_poll_deadline = Some(Instant::now() - Duration::from_millis(10));
+    h.engine.on_timer_tick();
+    let poll_id = find_req_id(&h.drain(), "winc/getSecret").unwrap();
+    h.reply(poll_id, json!({ "value": "sk-good" }));
+    assert!(h.engine.last_error.is_none());
+    assert!(has_status(&h.drain(), "GhostTab"));
+}
+
+#[tokio::test]
+async fn lsp_hover_fallback_runs_only_when_no_sensitive_definition_found() {
+    let ws = make_temp_dir("lsp_hover");
+    fs::write(ws.join(IGNORE_FILE_NAME), "*.internal.ts\n").unwrap();
+    let ignored_ts = ws.join("secrets.internal.ts");
+    fs::write(&ignored_ts, "export const API_TOKEN = \"sk-secret\";\n").unwrap();
+    let secrets_json = ws.join("secrets.json");
+    fs::write(&secrets_json, "{\"TOKEN\": \"top-secret\"}\n").unwrap();
+    let app_ts = ws.join("app.ts");
+    let src = "const x = book.\nconst y = API_TOKEN.\nconst z = cfg.\n";
+    fs::write(&app_ts, src).unwrap();
+
+    let mut h = Harness::new();
+    h.init(json!({ "provider": "ollama" }), Some(&ws));
+    h.attach_lsp(1, &app_ts.to_string_lossy(), "typescript", src);
+
+    // Case 1: Both typeDefinition & definition return empty -> falls back to hover & injects context.
+    let (td1, def1) = h.prefetch_lsp(
         1,
         Position {
             line: 1,
-            column: 13,
+            column: 16,
         },
     );
-    engine.prefetch_lsp_context(
-        1,
-        1,
-        Position {
-            line: 1,
-            column: 13,
-        },
+    h.reply(td1, json!({ "result": [] }));
+    assert!(find_lsp_id(&h.drain(), "textDocument/hover").is_none());
+    h.reply(def1, json!({ "result": [] }));
+    let hover_id = find_lsp_id(&h.drain(), "textDocument/hover").expect("hover fallback");
+    h.reply(
+        hover_id,
+        json!({ "result": { "contents": { "kind": "markdown", "value": "```ts\ninterface Book { spread: number }\n```" }}}),
     );
-    let msgs = drain_messages(&mut out_rx);
-    assert!(msgs
-        .iter()
-        .all(|m| m.get("method").and_then(Value::as_str) != Some("winc/lspServers")));
-}
-
-#[tokio::test]
-async fn evicts_stale_pending_rpc_entries_after_ttl() {
-    let (mut engine, mut out_rx, _worker_rx) = make_engine();
-    init_and_open_doc(&mut engine, &mut out_rx);
-
-    let initial_fresh = engine.pending_rpc.len();
-    assert!(initial_fresh > 0);
-
-    let expired = Instant::now() - PENDING_RPC_TTL - Duration::from_secs(1);
-    for id in 100..106 {
-        engine.pending_rpc.insert(
-            id,
-            PendingRpcEntry {
-                sent_at: expired,
-                request: PendingRpcRequest::LspHover {
-                    symbol: "Stale".to_owned(),
-                },
-            },
-        );
-    }
-    assert_eq!(engine.pending_rpc.len(), initial_fresh + 6);
-
-    engine.evict_stale_pending_rpc();
-    assert_eq!(engine.pending_rpc.len(), initial_fresh);
-    for id in 100..106 {
-        assert!(!engine.pending_rpc.contains_key(&id));
-    }
-}
-
-#[tokio::test]
-async fn desynced_document_change_triggers_resync_editor() {
-    let (mut engine, mut out_rx, _worker_rx) = make_engine();
-    init_and_open_doc(&mut engine, &mut out_rx);
-
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/documentChanged",
-        "params": {
-            "document": 1,
-            "revision": 100,
-            "baseRevision": 99,
-            "changes": [{
-                "start": { "line": 1, "column": 1 },
-                "end": { "line": 1, "column": 1 },
-                "text": "x"
-            }]
-        }
-    }));
-    let msgs = drain_messages(&mut out_rx);
-    assert!(msgs
-        .iter()
-        .any(|m| m.get("method").and_then(Value::as_str) == Some("winc/getEditor")));
-}
-
-#[tokio::test]
-async fn lsp_definition_empty_falls_back_to_hover_and_injects_context() {
-    let (mut engine, mut out_rx, _worker_rx) = make_engine();
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/initialize",
-        "params": {
-            "capabilities": { "revision": 47 },
-            "settings": { "provider": "ollama" }
-        }
-    }));
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/documentOpened",
-        "params": {
-            "document": 1,
-            "revision": 1,
-            "name": "app.rs",
-            "path": "/repo/src/app.rs",
-            "language": "rust",
-            "readOnly": false,
-            "text": "fn run(book: &OrderBook) {\n    book.\n}\n"
-        }
-    }));
-    let open_msgs = drain_messages(&mut out_rx);
-    let lsp_srv_id = open_msgs
-        .iter()
-        .find(|m| m["method"] == "winc/lspServers")
-        .unwrap()["id"]
-        .as_u64()
-        .unwrap();
-
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "id": lsp_srv_id,
-        "result": { "servers": [{ "name": "rust-analyzer", "encoding": "utf-16" }] }
-    }));
-
-    engine.prefetch_lsp_context(
-        1,
-        1,
-        Position {
-            line: 2,
-            column: 10,
-        },
-    );
-    let lsp_reqs = drain_messages(&mut out_rx);
-    let td_req = lsp_reqs
-        .iter()
-        .find(|m| m["params"]["method"] == "textDocument/typeDefinition")
-        .expect("typeDefinition request");
-    let td_id = td_req["id"].as_u64().unwrap();
-
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "id": td_id,
-        "result": { "result": [] }
-    }));
-    let hover_msgs = drain_messages(&mut out_rx);
-    let hover_req = hover_msgs
-        .iter()
-        .find(|m| m["params"]["method"] == "textDocument/hover")
-        .expect("hover fallback request");
-    let hover_id = hover_req["id"].as_u64().unwrap();
-
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "id": hover_id,
-        "result": {
-            "result": {
-                "contents": {
-                    "kind": "markdown",
-                    "value": "```rust\npub struct OrderBook { pub spread_bps: u32 }\n```"
-                }
-            }
-        }
-    }));
-
-    let doc = engine.docs.get(1).unwrap().clone();
-    let header = engine.context.build_pinned_header(
+    let doc = h.engine.docs.get(1).unwrap().clone();
+    let header = h.engine.context.build_pinned_header(
         &doc,
         Position {
-            line: 2,
-            column: 10,
+            line: 1,
+            column: 16,
         },
-        &engine.docs,
+        &h.engine.docs,
         2048,
         true,
     );
-    assert!(header.contains("spread_bps"));
-}
+    assert!(header.contains("spread: number"));
 
-#[tokio::test]
-async fn worker_done_ignores_stale_seq_sets_error_backoff_and_recovers_on_click() {
-    let (mut engine, mut out_rx, _worker_rx) = make_engine();
-    init_and_open_doc(&mut engine, &mut out_rx);
+    // Case 2: TS const in `.ghosttabignore` (`typeDefinition` empty, `definition` ignored) -> skip hover.
+    let (td2, def2) = h.prefetch_lsp(
+        1,
+        Position {
+            line: 2,
+            column: 21,
+        },
+    );
+    h.reply(td2, json!({ "result": [] }));
+    h.reply(
+        def2,
+        json!({ "result": [{ "uri": file_uri(&ignored_ts), "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 10 }}}] }),
+    );
+    assert!(find_lsp_id(&h.drain(), "textDocument/hover").is_none());
 
-    engine.in_flight_seq = 5;
-    let pos = Position { line: 2, column: 5 };
-
-    // Stale sequence (4 != 5) must be ignored completely.
-    engine.handle_worker_event(WorkerEvent::Done {
-        seq: 4,
-        document: 1,
-        revision: 1,
-        position: pos,
-        language: "rust".to_owned(),
-        prefix: "fn f() {\n    ".to_owned(),
-        suffix: "\n}\n".to_owned(),
-        single_line: false,
-        cache_key: 111,
-        result: Ok(FimResponse {
-            text: "stale()".to_owned(),
-            usage: None,
-            ttft_ms: Some(10),
-            total_ms: 15,
-        }),
-    });
-    assert!(engine.active_ghost.is_none());
-    assert!(drain_messages(&mut out_rx).is_empty());
-
-    // Matching sequence with Unauthorized error sets Auth Error status AND activates backoff.
-    engine.handle_worker_event(WorkerEvent::Done {
-        seq: 5,
-        document: 1,
-        revision: 1,
-        position: pos,
-        language: "rust".to_owned(),
-        prefix: "fn f() {\n    ".to_owned(),
-        suffix: "\n}\n".to_owned(),
-        single_line: false,
-        cache_key: 111,
-        result: Err(FimError::Unauthorized("invalid key".to_owned())),
-    });
-    let err_msgs = drain_messages(&mut out_rx);
-    assert!(err_msgs.iter().any(|m| {
-        m["method"] == "winc/setStatus" && m["params"]["text"] == "GhostTab: Auth Error"
-    }));
-
-    // Auto typing while in auth error backoff must NOT schedule another request.
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/documentChanged",
-        "params": {
-            "document": 1,
-            "revision": 2,
-            "baseRevision": 1,
-            "changes": [{
-                "start": { "line": 2, "column": 5 },
-                "end": { "line": 2, "column": 5 },
-                "text": "x"
-            }]
-        }
-    }));
-    assert!(engine.next_trigger_deadline().is_none());
-
-    // Clicking the error status bar item shows error details & clears backoff (without pausing!).
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/statusClicked",
-        "params": { "id": STATUS_ID }
-    }));
-    let click_msgs = drain_messages(&mut out_rx);
-    assert!(click_msgs.iter().any(|m| m["method"] == "winc/notify"
-        && m["params"]["message"]
-            .as_str()
-            .is_some_and(|s| s.contains("invalid key"))));
-    assert!(engine.is_auto_enabled());
-    assert!(engine.last_error.is_none());
-}
-
-#[tokio::test]
-async fn disabled_language_skips_auto_trigger_but_allows_manual_trigger() {
-    let (mut engine, mut out_rx, _worker_rx) = make_engine();
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/initialize",
-        "params": {
-            "capabilities": { "revision": 47 },
-            "settings": { "provider": "ollama", "disabledLanguages": "markdown,plaintext" }
-        }
-    }));
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/documentOpened",
-        "params": {
-            "document": 2,
-            "revision": 1,
-            "name": "README.md",
-            "language": "markdown",
-            "readOnly": false,
-            "text": "# Hello\n"
-        }
-    }));
-    let _ = drain_messages(&mut out_rx);
-
-    // Auto typing in markdown must NOT schedule a trigger.
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/documentChanged",
-        "params": {
-            "document": 2,
-            "revision": 2,
-            "baseRevision": 1,
-            "changes": [{
-                "start": { "line": 2, "column": 1 },
-                "end": { "line": 2, "column": 1 },
-                "text": "world"
-            }]
-        }
-    }));
-    assert!(engine.next_trigger_deadline().is_none());
-
-    // Manual trigger (`Alt+\`) overrides disabledLanguages.
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/action",
-        "params": { "action": "trigger" }
-    }));
-    assert!(engine.next_trigger_deadline().is_some());
-}
-
-#[tokio::test]
-async fn pure_deletion_does_not_auto_trigger_completion() {
-    let (mut engine, mut out_rx, _worker_rx) = make_engine();
-    init_and_open_doc(&mut engine, &mut out_rx);
-
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/documentChanged",
-        "params": {
-            "document": 1,
-            "revision": 2,
-            "baseRevision": 1,
-            "changes": [{
-                "start": { "line": 2, "column": 1 },
-                "end": { "line": 2, "column": 5 },
-                "text": ""
-            }]
-        }
-    }));
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/selectionChanged",
-        "params": {
-            "document": 1,
-            "revision": 2,
-            "selections": [{
-                "start": { "line": 2, "column": 1 },
-                "end": { "line": 2, "column": 1 }
-            }]
-        }
-    }));
-    assert!(engine.next_trigger_deadline().is_none());
-}
-
-#[tokio::test]
-async fn custom_provider_without_base_url_or_model_never_sends_requests() {
-    let (mut engine, mut out_rx, _worker_rx) = make_engine();
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/initialize",
-        "params": {
-            "locale": "en-US",
-            "capabilities": { "revision": 47 },
-            "settings": { "provider": "custom" }
-        }
-    }));
-    let init_msgs = drain_messages(&mut out_rx);
-    assert!(init_msgs
-        .iter()
-        .any(|m| { m["method"] == "winc/setStatus" && m["params"]["text"] == "GhostTab: No URL" }));
-
-    // Clicking status bar notifies user to set Base URL instead of pausing.
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/statusClicked",
-        "params": { "id": STATUS_ID }
-    }));
-    let click_msgs = drain_messages(&mut out_rx);
-    assert!(click_msgs.iter().any(|m| m["method"] == "winc/notify"));
-    assert!(engine.is_auto_enabled());
-
-    // Setting baseUrl without model transitions cleanly to No Model.
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/settingsChanged",
-        "params": {
-            "settings": { "provider": "custom", "baseUrl": "http://localhost:8000/v1" }
-        }
-    }));
-    let msgs = drain_messages(&mut out_rx);
-    assert!(msgs.iter().any(|m| {
-        m["method"] == "winc/setStatus" && m["params"]["text"] == "GhostTab: No Model"
-    }));
-}
-
-#[tokio::test]
-async fn sensitive_file_and_project_ghosttabignore_block_triggers_and_show_protected_status() {
-    let ws = make_temp_dir("sensitive");
-    fs::write(ws.join(IGNORE_FILE_NAME), "*.internal.rs\n").unwrap();
-    let internal_file = ws.join("billing.internal.rs");
-    fs::write(&internal_file, "fn charge() {}\n").unwrap();
-
-    let (mut engine, mut out_rx, _worker_rx) = make_engine();
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/initialize",
-        "params": {
-            "locale": "zh-CN",
-            "workspace": ws.to_string_lossy(),
-            "capabilities": { "revision": 47 },
-            "settings": { "provider": "ollama" }
-        }
-    }));
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/documentOpened",
-        "params": {
-            "document": 10,
-            "revision": 1,
-            "name": "billing.internal.rs",
-            "path": internal_file.to_string_lossy(),
-            "language": "rust",
-            "readOnly": false,
-            "text": "fn charge() {\n}\n"
-        }
-    }));
-    let open_msgs = drain_messages(&mut out_rx);
-    // Must not even probe LSP servers on a sensitive file.
-    assert!(open_msgs.iter().all(|m| m["method"] != "winc/lspServers"));
-
-    // Move selection into the sensitive document -> status shows Protected.
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/selectionChanged",
-        "params": {
-            "document": 10,
-            "revision": 1,
-            "selections": [{
-                "start": { "line": 1, "column": 14 },
-                "end": { "line": 1, "column": 14 }
-            }]
-        }
-    }));
-    let sel_msgs = drain_messages(&mut out_rx);
-    assert!(sel_msgs.iter().any(|m| {
-        m["method"] == "winc/setStatus" && m["params"]["text"] == "GhostTab: 已保护"
-    }));
-
-    // Auto typing in the sensitive file must NOT schedule a trigger.
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/documentChanged",
-        "params": {
-            "document": 10,
-            "revision": 2,
-            "baseRevision": 1,
-            "changes": [{
-                "start": { "line": 1, "column": 14 },
-                "end": { "line": 1, "column": 14 },
-                "text": "\n    "
-            }]
-        }
-    }));
-    assert!(engine.next_trigger_deadline().is_none());
-
-    // Manual trigger on sensitive file shows protection notice and does NOT schedule.
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/action",
-        "params": { "action": "trigger" }
-    }));
-    assert!(engine.next_trigger_deadline().is_none());
-    let manual_msgs = drain_messages(&mut out_rx);
-    assert!(manual_msgs.iter().any(|m| {
-        m["method"] == "winc/notify"
-            && m["params"]["message"]
-                .as_str()
-                .is_some_and(|s| s.contains(".ghosttabignore"))
-    }));
+    // Case 3: Built-in sensitive file (`definition` replies FIRST, `typeDefinition` empty SECOND) -> skip hover.
+    let (td3, def3) = h.prefetch_lsp(
+        1,
+        Position {
+            line: 3,
+            column: 15,
+        },
+    );
+    h.reply(
+        def3,
+        json!({ "result": [{ "uri": file_uri(&secrets_json), "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 10 }}}] }),
+    );
+    h.reply(td3, json!({ "result": [] }));
+    assert!(find_lsp_id(&h.drain(), "textDocument/hover").is_none());
 
     let _ = fs::remove_dir_all(&ws);
 }
 
 #[tokio::test]
-async fn status_click_pauses_clears_ghost_and_provider_switch_resets_stats_and_cache() {
-    let (mut engine, mut out_rx, _worker_rx) = make_engine();
-    init_and_open_doc(&mut engine, &mut out_rx);
+async fn lsp_servers_negative_cache_and_desync_resync() {
+    let mut h = Harness::new();
+    h.init(json!({ "provider": "ollama" }), None);
+    let open = h.open_doc(1, "/repo/src/a.rs", "rust", "let x = foo.\n");
+    let srv_id = find_req_id(&open, "winc/lspServers").unwrap();
+    h.reply(srv_id, json!({ "servers": [] }));
+    let _ = h.drain();
 
-    let pos = Position { line: 2, column: 5 };
-    engine.cache.insert(42, "cached()".to_owned());
-    engine.stats.record(&TokenUsage {
-        prompt_tokens: 1000,
-        completion_tokens: 50,
-        cache_hit_tokens: 800,
-        cache_miss_tokens: 200,
-    });
-    engine.publish_ghost(1, 1, pos, "let a = 1;".to_owned());
-    let _ = drain_messages(&mut out_rx);
-
-    // Clicking status bar pauses GhostTab and clears active ghost.
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/statusClicked",
-        "params": { "id": STATUS_ID }
-    }));
-    assert!(engine.active_ghost.is_none());
-    let msgs = drain_messages(&mut out_rx);
-    assert!(msgs
-        .iter()
-        .any(|m| m["method"] == "winc/setGhostText" && m["params"]["text"] == ""));
-    assert!(msgs
-        .iter()
-        .any(|m| m["method"] == "winc/setStatus" && m["params"]["text"] == "GhostTab: Off"));
-
-    // Switching provider clears both the completion cache and accumulated session stats.
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/settingsChanged",
-        "params": {
-            "settings": { "provider": "codestral", "model": "codestral-latest" }
-        }
-    }));
-    assert!(engine.cache.get(42).is_none());
-    assert_eq!(engine.stats.requests, 0);
-}
-
-#[tokio::test]
-async fn initializes_chinese_locale_and_ignores_removed_enabled_setting() {
-    let (mut engine, mut out_rx, _worker_rx) = make_engine();
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/initialize",
-        "params": {
-            "locale": "zh-CN",
-            "capabilities": { "revision": 47 },
-            // Removed legacy `enabled: false` must NOT trap upgraded users in paused state.
-            "settings": { "enabled": false, "provider": "ollama" }
-        }
-    }));
-    let init_msgs = drain_messages(&mut out_rx);
-    assert!(init_msgs
-        .iter()
-        .any(|m| m["method"] == "winc/setStatus" && m["params"]["text"] == "GhostTab"));
-
-    // Clicking status bar pauses cleanly in Chinese.
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/statusClicked",
-        "params": { "id": STATUS_ID }
-    }));
-    let pause_msgs = drain_messages(&mut out_rx);
-    assert!(pause_msgs
-        .iter()
-        .any(|m| m["method"] == "winc/setStatus" && m["params"]["text"] == "GhostTab: 已暂停"));
-}
-
-#[tokio::test]
-async fn empty_api_key_filled_later_updates_status_without_restart() {
-    let (mut engine, mut out_rx, _worker_rx) = make_engine();
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/initialize",
-        "params": {
-            "locale": "zh-CN",
-            "capabilities": { "revision": 47 },
-            "settings": { "provider": "deepseek" }
-        }
-    }));
-    let init_msgs = drain_messages(&mut out_rx);
-    let init_secret_id = init_msgs
-        .iter()
-        .find(|m| m["method"] == "winc/getSecret")
-        .unwrap()["id"]
-        .as_u64()
-        .unwrap();
-
-    // Keychain initially empty -> status shows missing key AND arms bounded poll.
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "id": init_secret_id,
-        "result": { "value": "" }
-    }));
-    let missing_msgs = drain_messages(&mut out_rx);
-    assert!(missing_msgs
-        .iter()
-        .any(|m| m["method"] == "winc/setStatus" && m["params"]["text"] == "GhostTab: 缺少密钥"));
-    assert!(engine.next_wake_deadline().is_some());
-
-    // Simulate poll timer firing after the user saves their API Key in Settings
-    // (without Winc sending `winc/settingsChanged`).
-    engine.api_key_poll_deadline = Some(Instant::now() - Duration::from_millis(10));
-    engine.on_timer_tick();
-    let poll_msgs = drain_messages(&mut out_rx);
-    let poll_secret_id = poll_msgs
-        .iter()
-        .find(|m| m["method"] == "winc/getSecret")
-        .expect("poll must re-query winc/getSecret")["id"]
-        .as_u64()
-        .unwrap();
-
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "id": poll_secret_id,
-        "result": { "value": "sk-newly-saved" }
-    }));
-    let recovered_msgs = drain_messages(&mut out_rx);
-    assert!(recovered_msgs
-        .iter()
-        .any(|m| m["method"] == "winc/setStatus" && m["params"]["text"] == "GhostTab"));
-    assert!(
-        engine.api_key_poll_deadline.is_none(),
-        "poll must stop once key is loaded"
+    // Unavailable LSP must not re-query on every keystroke during cooldown.
+    h.engine.prefetch_lsp_context(
+        1,
+        1,
+        Position {
+            line: 1,
+            column: 13,
+        },
     );
+    assert!(find_req_id(&h.drain(), "winc/lspServers").is_none());
+
+    // Base revision mismatch must request full editor resync.
+    h.insert_at(1, 99, 1, 1, "x");
+    assert!(find_req_id(&h.drain(), "winc/getEditor").is_some());
 }
 
 #[tokio::test]
-async fn clicking_missing_key_status_picks_up_newly_saved_key_without_stale_notice() {
-    let (mut engine, mut out_rx, _worker_rx) = make_engine();
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/initialize",
-        "params": {
-            "locale": "en-US",
-            "capabilities": { "revision": 47 },
-            "settings": { "provider": "deepseek" }
-        }
-    }));
-    let init_msgs = drain_messages(&mut out_rx);
-    let init_secret_id = init_msgs
-        .iter()
-        .find(|m| m["method"] == "winc/getSecret")
-        .unwrap()["id"]
-        .as_u64()
-        .unwrap();
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "id": init_secret_id,
-        "result": { "value": null }
-    }));
-    let _ = drain_messages(&mut out_rx);
-
-    // User fills key in Settings, then clicks `GhostTab: No Key`.
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/statusClicked",
-        "params": { "id": STATUS_ID }
-    }));
-    let click_msgs = drain_messages(&mut out_rx);
-    let recheck_id = click_msgs
-        .iter()
-        .find(|m| m["method"] == "winc/getSecret")
-        .expect("clicking No Key must re-query secret")["id"]
-        .as_u64()
-        .unwrap();
-
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "id": recheck_id,
-        "result": { "value": "sk-valid-now" }
-    }));
-    let msgs = drain_messages(&mut out_rx);
-    assert!(msgs
-        .iter()
-        .any(|m| m["method"] == "winc/setStatus" && m["params"]["text"] == "GhostTab"));
-    assert!(
-        msgs.iter().all(|m| m["method"] != "winc/notify"),
-        "must not pop a stale missing-key notice when key is already saved"
-    );
-}
-
-#[tokio::test]
-async fn replacing_bad_api_key_after_401_clears_error_backoff_automatically() {
-    let (mut engine, mut out_rx, _worker_rx) = make_engine();
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/initialize",
-        "params": {
-            "capabilities": { "revision": 47 },
-            "settings": { "provider": "deepseek" }
-        }
-    }));
-    let init_msgs = drain_messages(&mut out_rx);
-    let init_secret_id = init_msgs
-        .iter()
-        .find(|m| m["method"] == "winc/getSecret")
-        .unwrap()["id"]
-        .as_u64()
-        .unwrap();
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "id": init_secret_id,
-        "result": { "value": "sk-wrong" }
-    }));
-    let _ = drain_messages(&mut out_rx);
-
-    engine.in_flight_seq = 1;
-    engine.handle_worker_event(WorkerEvent::Done {
-        seq: 1,
-        document: 1,
-        revision: 1,
-        position: Position { line: 1, column: 1 },
-        language: "rust".to_owned(),
-        prefix: String::new(),
-        suffix: String::new(),
-        single_line: true,
-        cache_key: 1,
-        result: Err(FimError::Unauthorized("bad key".to_owned())),
-    });
-    let _ = drain_messages(&mut out_rx);
-    assert!(engine.api_key_poll_deadline.is_some());
-
-    // Poll ticks and discovers the user replaced `sk-wrong` with `sk-good`.
-    engine.api_key_poll_deadline = Some(Instant::now() - Duration::from_millis(10));
-    engine.on_timer_tick();
-    let poll_msgs = drain_messages(&mut out_rx);
-    let recheck_id = poll_msgs
-        .iter()
-        .find(|m| m["method"] == "winc/getSecret")
-        .unwrap()["id"]
-        .as_u64()
-        .unwrap();
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "id": recheck_id,
-        "result": { "value": "sk-good" }
-    }));
-    let msgs = drain_messages(&mut out_rx);
-    assert!(engine.last_error.is_none());
-    assert!(msgs
-        .iter()
-        .any(|m| m["method"] == "winc/setStatus" && m["params"]["text"] == "GhostTab"));
-}
-
-#[tokio::test]
-async fn empty_done_completion_clears_stale_partial_ghost() {
-    let (mut engine, mut out_rx, _worker_rx) = make_engine();
-    init_and_open_doc(&mut engine, &mut out_rx);
-
+async fn worker_lifecycle_stale_seq_empty_done_and_error_backoff() {
+    let mut h = Harness::new();
+    h.init(json!({ "provider": "ollama" }), None);
+    h.open_doc(1, "/repo/src/demo.rs", "rust", "fn f() {\n    \n}\n");
     let pos = Position { line: 2, column: 5 };
-    engine.in_flight_seq = 7;
+    h.engine.in_flight_seq = 5;
 
-    engine.handle_worker_event(WorkerEvent::Partial {
-        seq: 7,
+    // Stale seq ignored.
+    h.engine.handle_worker_event(WorkerEvent::Done {
+        seq: 4,
         document: 1,
         revision: 1,
         position: pos,
-        suffix: "\n}\n".to_owned(),
+        suffix: "\n}\n".into(),
         single_line: false,
-        raw: "let x = 1;\n".to_owned(),
-    });
-    let partial_msgs = drain_messages(&mut out_rx);
-    assert!(partial_msgs
-        .iter()
-        .any(|m| m["method"] == "winc/setGhostText" && m["params"]["text"] == "let x = 1;"));
-    assert!(engine.active_ghost.is_some());
-
-    // Final cleaned completion ends up empty (e.g. entirely overlapping suffix) -> must clear!
-    engine.handle_worker_event(WorkerEvent::Done {
-        seq: 7,
-        document: 1,
-        revision: 1,
-        position: pos,
-        language: "rust".to_owned(),
-        prefix: "fn f() {\n    ".to_owned(),
-        suffix: "let x = 1;\n}\n".to_owned(),
-        single_line: true,
-        cache_key: 77,
+        cache_key: 1,
         result: Ok(FimResponse {
-            text: "let x = 1;".to_owned(),
+            text: "stale()".into(),
             usage: None,
-            ttft_ms: Some(10),
-            total_ms: 20,
+            ttft_ms: Some(5),
+            total_ms: 10,
         }),
     });
-    assert!(engine.active_ghost.is_none());
-    let done_msgs = drain_messages(&mut out_rx);
-    assert!(done_msgs
+    assert!(h.engine.active_ghost.is_none());
+
+    // Partial emitted, then Done cleans to empty -> stale partial ghost must be cleared.
+    h.engine.handle_worker_event(WorkerEvent::Partial {
+        seq: 5,
+        document: 1,
+        revision: 1,
+        position: pos,
+        suffix: "\n}\n".into(),
+        single_line: false,
+        raw: "let x = 1;\n".into(),
+    });
+    assert!(h.engine.active_ghost.is_some());
+    let _ = h.drain();
+
+    h.engine.handle_worker_event(WorkerEvent::Done {
+        seq: 5,
+        document: 1,
+        revision: 1,
+        position: pos,
+        suffix: "let x = 1;\n}\n".into(),
+        single_line: true,
+        cache_key: 2,
+        result: Ok(FimResponse {
+            text: "let x = 1;".into(),
+            usage: None,
+            ttft_ms: Some(5),
+            total_ms: 10,
+        }),
+    });
+    assert!(h.engine.active_ghost.is_none());
+    assert!(h
+        .drain()
         .iter()
         .any(|m| m["method"] == "winc/setGhostText" && m["params"]["text"] == ""));
-}
 
-#[tokio::test]
-async fn expired_transient_error_cooldown_allows_status_click_to_pause() {
-    use super::{ErrorBackoff, ErrorState};
+    // Auth error suppresses auto-trigger until status click clears backoff without pausing.
+    h.engine.handle_worker_event(WorkerEvent::Done {
+        seq: 5,
+        document: 1,
+        revision: 1,
+        position: pos,
+        suffix: String::new(),
+        single_line: true,
+        cache_key: 3,
+        result: Err(FimError::Unauthorized("invalid key".into())),
+    });
+    assert!(has_status(&h.drain(), "GhostTab: Auth Error"));
+    h.insert_at(1, 1, 2, 5, "x");
+    assert!(h.engine.next_trigger_deadline().is_none());
+    let click = h.click_status();
+    assert!(click.iter().any(|m| m["method"] == "winc/notify"));
+    assert!(h.engine.is_auto_enabled() && h.engine.last_error.is_none());
 
-    let (mut engine, mut out_rx, _worker_rx) = make_engine();
-    init_and_open_doc(&mut engine, &mut out_rx);
-
-    engine.last_error = Some(ErrorState {
+    // Expired transient cooldown does NOT hijack status click; clicking pauses cleanly.
+    h.engine.last_error = Some(ErrorState {
         label: "Network Error",
-        detail: "temporary blip".to_owned(),
+        detail: "blip".into(),
         backoff: ErrorBackoff::CooldownUntil(Instant::now() - Duration::from_secs(1)),
     });
-
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/statusClicked",
-        "params": { "id": STATUS_ID }
-    }));
-    let msgs = drain_messages(&mut out_rx);
-    assert!(
-        msgs.iter().all(|m| m["method"] != "winc/notify"),
-        "expired transient error must not pop a stale retry notice"
-    );
-    assert!(!engine.is_auto_enabled());
-    assert!(msgs
-        .iter()
-        .any(|m| m["method"] == "winc/setStatus" && m["params"]["text"] == "GhostTab: Off"));
+    let expired_click = h.click_status();
+    assert!(expired_click.iter().all(|m| m["method"] != "winc/notify"));
+    assert!(!h.engine.is_auto_enabled());
 }
 
 #[tokio::test]
-async fn ghosttabignore_reload_clears_completion_cache() {
-    let ws = make_temp_dir("ignore_cache");
-    let (mut engine, mut out_rx, _worker_rx) = make_engine();
-    engine.handle_message(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/initialize",
-        "params": {
-            "workspace": ws.to_string_lossy(),
-            "capabilities": { "revision": 47 },
-            "settings": { "provider": "ollama" }
-        }
-    }));
-    let _ = drain_messages(&mut out_rx);
+async fn trigger_gates_disabled_language_pure_deletion_and_sensitive_ignore() {
+    let ws = make_temp_dir("gates");
+    fs::write(ws.join(IGNORE_FILE_NAME), "*.internal.rs\n").unwrap();
+    let internal = ws.join("billing.internal.rs");
+    fs::write(&internal, "fn charge() {}\n").unwrap();
 
-    engine.cache.insert(999, "cached_value()".to_owned());
+    let mut h = Harness::new();
+    h.init(
+        json!({ "provider": "ollama", "disabledLanguages": "markdown" }),
+        Some(&ws),
+    );
+
+    // 1. Disabled language skips auto-trigger but allows manual trigger.
+    h.open_doc(1, "/repo/README.md", "markdown", "# Hi\n");
+    h.insert_at(1, 1, 2, 1, "abc");
+    assert!(h.engine.next_trigger_deadline().is_none());
+    h.notify("winc/action", json!({ "action": "trigger" }));
+    assert!(h.engine.next_trigger_deadline().is_some());
+
+    // 2. Pure deletion does not auto-trigger.
+    h.open_doc(2, "/repo/src/lib.rs", "rust", "fn f() {\n    abc\n}\n");
+    h.engine.pending_trigger = None;
+    h.notify(
+        "winc/documentChanged",
+        json!({
+            "document": 2,
+            "revision": 2,
+            "baseRevision": 1,
+            "changes": [{ "start": { "line": 2, "column": 5 }, "end": { "line": 2, "column": 8 }, "text": "" }]
+        }),
+    );
+    assert!(h.engine.next_trigger_deadline().is_none());
+
+    // 3. `.ghosttabignore`-matched file blocks LSP, auto & manual triggers, and clears cache on reload.
+    let open_sens = h.open_doc(3, &internal.to_string_lossy(), "rust", "fn charge() {}\n");
+    assert!(open_sens.iter().all(|m| m["method"] != "winc/lspServers"));
+    h.insert_at(3, 1, 1, 14, "\n");
+    assert!(h.engine.next_trigger_deadline().is_none());
+    h.notify("winc/action", json!({ "action": "trigger" }));
+    assert!(h.engine.next_trigger_deadline().is_none());
+    assert!(h.drain().iter().any(|m| m["method"] == "winc/notify"));
+
+    h.engine.cache.insert(99, "cached".into());
     fs::write(ws.join(IGNORE_FILE_NAME), "*.secret.rs\n").unwrap();
-
-    assert!(engine.sync_ignore_rules(true));
-    assert!(engine.cache.get(999).is_none());
+    assert!(h.engine.sync_ignore_rules(true));
+    assert!(h.engine.cache.get(99).is_none());
 
     let _ = fs::remove_dir_all(&ws);
 }

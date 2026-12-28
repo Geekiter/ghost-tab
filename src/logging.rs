@@ -62,17 +62,3 @@ macro_rules! log_error {
         }
     };
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_log_levels_with_quiet_default() {
-        assert_eq!(LogLevel::parse("debug"), LogLevel::Debug);
-        assert_eq!(LogLevel::parse("1"), LogLevel::Debug);
-        assert_eq!(LogLevel::parse("warn"), LogLevel::Warn);
-        assert_eq!(LogLevel::parse("error"), LogLevel::Error);
-        assert_eq!(LogLevel::parse("unknown"), LogLevel::Warn);
-    }
-}

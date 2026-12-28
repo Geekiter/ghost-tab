@@ -19,13 +19,13 @@ use crate::document::{parse_changes, DocumentStore};
 use crate::fim::{FimClient, FimError, FimRequest, FimResponse, SessionStats};
 use crate::i18n::UiLocale;
 use crate::postprocess::{
-    advance_position, clean_completion, clean_completion_with_syntax, normalize_lf, ActiveGhost,
+    advance_position, clean_completion, clean_final_completion, normalize_lf, ActiveGhost,
     CompletionCache, GhostAdvance, DEFAULT_MAX_GHOST_BYTES, DEFAULT_MAX_GHOST_LINES,
 };
 use crate::rpc::{Position, RpcSender};
 use crate::{log_debug, log_warn};
 
-use lsp::LspServerLookup;
+use lsp::{LspLookupBatch, LspServerLookup};
 
 const STATUS_ID: &str = "ghost-tab";
 const MIN_GHOST_PROTOCOL_REVISION: u64 = 47;
@@ -67,6 +67,7 @@ struct PendingRpcEntry {
 #[derive(Debug)]
 enum PendingRpcRequest {
     GetApiKey {
+        provider: FimProvider,
         notify_if_still_missing: bool,
         retry_trigger: Option<PendingTrigger>,
     },
@@ -75,12 +76,7 @@ enum PendingRpcRequest {
         document: u64,
     },
     LspDefinition {
-        document: u64,
-        revision: u64,
-        symbol: String,
-        lsp_line: u32,
-        lsp_char: u32,
-        fallback_to_hover: bool,
+        batch_id: u64,
     },
     LspHover {
         symbol: String,
@@ -118,8 +114,6 @@ pub enum WorkerEvent {
         document: u64,
         revision: u64,
         position: Position,
-        language: String,
-        prefix: String,
         suffix: String,
         single_line: bool,
         cache_key: u64,
@@ -148,6 +142,8 @@ pub struct Engine {
     pending_rpc: HashMap<u64, PendingRpcEntry>,
     docs: DocumentStore,
     lsp_servers: HashMap<u64, LspServerLookup>,
+    next_lsp_batch_id: u64,
+    lsp_batches: HashMap<u64, LspLookupBatch>,
     last_lsp_query: Option<(u64, String, Position)>,
     context: ContextEngine,
     cursor: Option<CursorState>,
@@ -189,6 +185,8 @@ impl Engine {
             pending_rpc: HashMap::new(),
             docs: DocumentStore::default(),
             lsp_servers: HashMap::new(),
+            next_lsp_batch_id: 1,
+            lsp_batches: HashMap::new(),
             last_lsp_query: None,
             context: ContextEngine::default(),
             cursor: None,
@@ -274,9 +272,13 @@ impl Engine {
         let now = Instant::now();
         self.pending_rpc
             .retain(|_, entry| now.duration_since(entry.sent_at) < PENDING_RPC_TTL);
+        self.lsp_batches
+            .retain(|_, batch| now.duration_since(batch.sent_at) < PENDING_RPC_TTL);
     }
 
     fn effective_api_key(&self) -> Option<String> {
+        // Ollama never uses or transmits an API key.
+        self.config.provider.api_key_secret_key()?;
         let key = self.secret_api_key.as_deref()?.trim();
         (!key.is_empty()).then(|| key.to_owned())
     }
@@ -346,25 +348,31 @@ impl Engine {
     }
 
     fn has_pending_api_key_query(&self) -> bool {
-        self.pending_rpc
-            .values()
-            .any(|entry| matches!(entry.request, PendingRpcRequest::GetApiKey { .. }))
+        let active = self.config.provider;
+        self.pending_rpc.values().any(|entry| {
+            matches!(
+                entry.request,
+                PendingRpcRequest::GetApiKey { provider, .. } if provider == active
+            )
+        })
     }
 
     fn needs_api_key_watch(&self) -> bool {
         if !self.ghost_supported || !self.is_auto_enabled() {
             return false;
         }
+        if self.config.provider.api_key_secret_key().is_none() {
+            return false;
+        }
         let missing_required_key =
             self.config.provider.requires_api_key() && self.effective_api_key().is_none();
-        let auth_or_billing_error = self.config.provider != FimProvider::Ollama
-            && matches!(
-                self.last_error,
-                Some(ErrorState {
-                    backoff: ErrorBackoff::UntilReset,
-                    ..
-                })
-            );
+        let auth_or_billing_error = matches!(
+            self.last_error,
+            Some(ErrorState {
+                backoff: ErrorBackoff::UntilReset,
+                ..
+            })
+        );
         missing_required_key || auth_or_billing_error
     }
 
@@ -396,16 +404,25 @@ impl Engine {
         notify_if_still_missing: bool,
         retry_trigger: Option<PendingTrigger>,
     ) {
+        let Some(secret_key) = self.config.provider.api_key_secret_key() else {
+            // Ollama never reads or transmits an API key.
+            self.secret_api_key = None;
+            self.api_key_loaded = true;
+            self.api_key_poll_deadline = None;
+            self.api_key_poll_remaining = 0;
+            return;
+        };
         self.last_api_key_check = Some(Instant::now());
         let id = self.alloc_id();
         self.insert_pending_rpc(
             id,
             PendingRpcRequest::GetApiKey {
+                provider: self.config.provider,
                 notify_if_still_missing,
                 retry_trigger,
             },
         );
-        self.rpc.get_secret(id, "apiKey");
+        self.rpc.get_secret(id, secret_key);
     }
 
     fn request_resync_editor(&mut self) {
@@ -431,9 +448,10 @@ impl Engine {
         };
         match entry.request {
             PendingRpcRequest::GetApiKey {
+                provider,
                 notify_if_still_missing,
                 retry_trigger,
-            } => self.on_api_key_response(msg, notify_if_still_missing, retry_trigger),
+            } => self.on_api_key_response(provider, msg, notify_if_still_missing, retry_trigger),
             PendingRpcRequest::ResyncEditor => {
                 if let Some(result) = msg.get("result").filter(|r| r.is_object()) {
                     self.docs.open_from_params(result);
@@ -442,23 +460,8 @@ impl Engine {
             PendingRpcRequest::LspServers { document } => {
                 self.on_lsp_servers_response(document, msg);
             }
-            PendingRpcRequest::LspDefinition {
-                document,
-                revision,
-                symbol,
-                lsp_line,
-                lsp_char,
-                fallback_to_hover,
-            } => {
-                self.on_lsp_definition_response(
-                    document,
-                    revision,
-                    symbol,
-                    lsp_line,
-                    lsp_char,
-                    fallback_to_hover,
-                    msg,
-                );
+            PendingRpcRequest::LspDefinition { batch_id } => {
+                self.on_lsp_definition_response(batch_id, msg);
             }
             PendingRpcRequest::LspHover { symbol } => {
                 self.on_lsp_hover_response(symbol, msg);
@@ -468,10 +471,15 @@ impl Engine {
 
     fn on_api_key_response(
         &mut self,
+        provider: FimProvider,
         msg: &Value,
         notify_if_still_missing: bool,
         retry_trigger: Option<PendingTrigger>,
     ) {
+        // Ignore stale replies from a previously active provider so credentials never cross providers.
+        if provider != self.config.provider {
+            return;
+        }
         let first_load = !self.api_key_loaded;
         let old_key = self.effective_api_key();
         self.api_key_loaded = true;
@@ -499,11 +507,14 @@ impl Engine {
             "missing"
         };
         if first_load || key_changed {
-            log_debug!("apiKey loaded: {key_src}");
+            log_debug!(
+                "apiKey ({}) loaded: {key_src}",
+                self.config.provider.as_str()
+            );
         }
         self.update_status();
 
-        if new_key.is_some() {
+        if new_key.is_some() || !self.config.provider.requires_api_key() {
             if let Some(mut trigger) = retry_trigger {
                 trigger.deadline = Instant::now();
                 self.pending_trigger = Some(trigger);
@@ -602,7 +613,8 @@ impl Engine {
     fn on_settings_changed(&mut self, params: &Value) {
         if let Some(settings) = params.get("settings") {
             let new_cfg = PluginConfig::from_settings(settings);
-            let provider_or_model_changed = new_cfg.provider != self.config.provider
+            let provider_changed = new_cfg.provider != self.config.provider;
+            let provider_or_model_changed = provider_changed
                 || new_cfg.effective_model() != self.config.effective_model()
                 || new_cfg.base_url != self.config.base_url;
             if provider_or_model_changed || new_cfg.context_size != self.config.context_size {
@@ -611,6 +623,16 @@ impl Engine {
             }
             if provider_or_model_changed {
                 self.stats.reset();
+                self.cancel_in_flight();
+            }
+            if provider_changed {
+                // Immediately drop the previous provider's secret so it can never be sent
+                // to a newly selected provider before the new secret finishes loading.
+                self.secret_api_key = None;
+                self.api_key_loaded = new_cfg.provider.api_key_secret_key().is_none();
+                self.api_key_poll_deadline = None;
+                self.api_key_poll_remaining = 0;
+                self.pending_trigger = None;
             }
             self.config = new_cfg;
         }
@@ -1005,10 +1027,21 @@ impl Engine {
             }
         }
 
+        if self.config.provider.api_key_secret_key().is_some()
+            && !self.api_key_loaded
+            && self.config.config_issue(true).is_none()
+        {
+            if !self.has_pending_api_key_query() {
+                self.request_api_key(trigger.manual, Some(trigger));
+            }
+            self.update_status();
+            return;
+        }
+
         let api_key = self.effective_api_key().unwrap_or_default();
         if let Some(issue) = self.config.config_issue(!api_key.is_empty()) {
             if issue == ConfigIssue::MissingApiKey {
-                // Re-query keychain in case the user filled in `apiKey` after startup
+                // Re-query keychain in case the user filled in the provider's API key after startup
                 // (Winc may not emit `winc/settingsChanged` when only a secret is saved).
                 self.arm_api_key_poll();
                 if !self.has_pending_api_key_query() {
@@ -1120,8 +1153,6 @@ impl Engine {
 
         let client = self.fim.clone();
         let worker_tx = self.worker_tx.clone();
-        let lang_for_done = doc.language.clone();
-        let prefix_for_done = ctx.prefix;
         let suffix_for_done = ctx.suffix;
         let single_line = ctx.single_line;
 
@@ -1145,8 +1176,6 @@ impl Engine {
                 document: trigger.document,
                 revision: trigger.revision,
                 position: trigger.position,
-                language: lang_for_done,
-                prefix: prefix_for_done,
                 suffix: suffix_for_done,
                 single_line,
                 cache_key,
@@ -1190,8 +1219,6 @@ impl Engine {
                 document,
                 revision,
                 position,
-                language,
-                prefix,
                 suffix,
                 single_line,
                 cache_key,
@@ -1220,9 +1247,7 @@ impl Engine {
                         }
                         self.last_error = None;
                         self.update_status();
-                        if let Some(cleaned) = clean_completion_with_syntax(
-                            &language,
-                            &prefix,
+                        if let Some(cleaned) = clean_final_completion(
                             &resp.text,
                             &suffix,
                             single_line,

@@ -105,7 +105,7 @@ pub fn extract_defined_symbol(line: &str) -> Option<(&str, bool)> {
 
 /// Strips leading visibility & declaration qualifiers such as `pub`, `pub(crate)`,
 /// `pub(in crate::foo::bar)`, `export default`, `async`, `unsafe`, `declare`, `abstract`, etc.
-fn strip_declaration_modifiers(mut s: &str) -> &str {
+pub fn strip_declaration_modifiers(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
 
@@ -132,6 +132,8 @@ fn strip_declaration_modifiers(mut s: &str) -> &str {
             "internal ",
             "static ",
             "final ",
+            "override ",
+            "readonly ",
         ] {
             if let Some(tail) = s.strip_prefix(kw) {
                 s = tail;

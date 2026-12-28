@@ -48,6 +48,17 @@ impl FimProvider {
         matches!(self, Self::DeepSeek | Self::Codestral)
     }
 
+    /// Returns the isolated Winc keychain secret key for this provider, or `None` for Ollama
+    /// (which never reads or transmits an API key).
+    pub fn api_key_secret_key(self) -> Option<&'static str> {
+        match self {
+            Self::DeepSeek => Some("deepseekApiKey"),
+            Self::Codestral => Some("codestralApiKey"),
+            Self::Custom => Some("customApiKey"),
+            Self::Ollama => None,
+        }
+    }
+
     pub fn default_model(self) -> Option<&'static str> {
         match self {
             Self::DeepSeek => Some(DEFAULT_DEEPSEEK_MODEL),
@@ -232,93 +243,59 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn parses_and_clamps_ui_settings_only() {
-        let val = json!({
-            "provider": "custom",
-            "baseUrl": "http://localhost:11434/v1/",
-            "model": "qwen2.5-coder:7b",
-            "contextSize": "large",
-            "debounceMs": 10,
-            "multiline": false,
-            "disabledLanguages": "Markdown, PlainText , json",
-            // Legacy/unknown keys must be ignored cleanly
-            "enabled": false,
-            "maxTokens": 9999,
-            "prefixChars": 100
-        });
-        let cfg = PluginConfig::from_settings(&val);
-        assert_eq!(cfg.provider, FimProvider::Custom);
-        assert_eq!(cfg.effective_base_url(), Some("http://localhost:11434/v1"));
-        assert_eq!(cfg.effective_model(), Some("qwen2.5-coder:7b"));
-        assert_eq!(cfg.context_size, ContextSize::Large);
-        assert_eq!(cfg.prefix_chars(), 16384);
-        assert_eq!(cfg.suffix_chars(), 4096);
-        assert_eq!(cfg.cross_file_chars(), 8192);
-        assert_eq!(cfg.max_tokens(), 512);
-        assert_eq!(cfg.debounce_ms, 50);
-        assert!(!cfg.multiline);
-        assert!(cfg.is_language_disabled("markdown"));
-        assert!(cfg.is_language_disabled("JSON"));
-        assert!(!cfg.is_language_disabled("rust"));
-        assert_eq!(cfg.config_issue(false), None);
-    }
-
-    #[test]
-    fn resolves_per_provider_defaults_and_rejects_incomplete_custom() {
-        let ds = PluginConfig::default();
-        assert_eq!(ds.effective_model(), Some("deepseek-flash"));
-        assert_eq!(ds.effective_base_url(), Some(DEEPSEEK_BETA_URL));
-        assert_eq!(ds.config_issue(false), Some(ConfigIssue::MissingApiKey));
-        assert_eq!(ds.config_issue(true), None);
-
-        let codestral = PluginConfig::from_settings(&json!({ "provider": "codestral" }));
-        assert_eq!(codestral.effective_model(), Some("codestral-latest"));
-        assert_eq!(codestral.effective_base_url(), Some(CODESTRAL_API_URL));
-
-        let ollama = PluginConfig::from_settings(&json!({ "provider": "ollama" }));
-        assert_eq!(ollama.effective_model(), Some("qwen2.5-coder:7b"));
-        assert_eq!(ollama.effective_base_url(), Some(OLLAMA_DEFAULT_URL));
-        assert_eq!(ollama.config_issue(false), None);
-
-        // Custom must NEVER silently fall back to DeepSeek URL or model.
+    fn validates_provider_rules_secret_isolation_and_clamping() {
+        // Custom must never silently fall back to DeepSeek URL or model.
         let custom_empty = PluginConfig::from_settings(&json!({ "provider": "custom" }));
-        assert_eq!(custom_empty.effective_base_url(), None);
-        assert_eq!(custom_empty.effective_model(), None);
         assert_eq!(
             custom_empty.config_issue(true),
             Some(ConfigIssue::MissingBaseUrl)
         );
-
         let custom_no_model = PluginConfig::from_settings(&json!({
             "provider": "custom",
-            "baseUrl": "http://localhost:8000/v1"
+            "baseUrl": "http://localhost:8000/v1/"
         }));
         assert_eq!(
             custom_no_model.effective_base_url(),
             Some("http://localhost:8000/v1")
         );
-        assert_eq!(custom_no_model.effective_model(), None);
         assert_eq!(
             custom_no_model.config_issue(false),
             Some(ConfigIssue::MissingModel)
         );
-    }
 
-    #[test]
-    fn applies_context_size_presets() {
-        let compact = PluginConfig::from_settings(&json!({ "contextSize": "compact" }));
-        assert_eq!(compact.context_size, ContextSize::Compact);
-        assert_eq!(compact.prefix_chars(), 3072);
-        assert_eq!(compact.suffix_chars(), 768);
-        assert_eq!(compact.cross_file_chars(), 1536);
-        assert_eq!(compact.max_tokens(), 128);
+        // Distinct keychain slots per provider; Ollama never uses a secret.
+        assert_eq!(
+            FimProvider::DeepSeek.api_key_secret_key(),
+            Some("deepseekApiKey")
+        );
+        assert_eq!(
+            FimProvider::Codestral.api_key_secret_key(),
+            Some("codestralApiKey")
+        );
+        assert_eq!(
+            FimProvider::Custom.api_key_secret_key(),
+            Some("customApiKey")
+        );
+        assert_eq!(FimProvider::Ollama.api_key_secret_key(), None);
+        assert_eq!(
+            PluginConfig::from_settings(&json!({ "provider": "ollama" })).config_issue(false),
+            None
+        );
 
-        let balanced = PluginConfig::default();
-        assert_eq!(balanced.context_size, ContextSize::Balanced);
-        assert_eq!(balanced.max_tokens(), 256);
-
-        let large = PluginConfig::from_settings(&json!({ "contextSize": "large" }));
-        assert_eq!(large.context_size, ContextSize::Large);
-        assert_eq!(large.max_tokens(), 512);
+        // Clamping, case-insensitive disabledLanguages, and ignoring legacy/unknown keys.
+        let cfg = PluginConfig::from_settings(&json!({
+            "provider": "custom",
+            "baseUrl": "http://localhost:11434/v1/",
+            "model": "qwen2.5-coder:7b",
+            "contextSize": "large",
+            "debounceMs": 10,
+            "disabledLanguages": "Markdown, JSON",
+            "enabled": false,
+            "maxTokens": 9999
+        }));
+        assert_eq!(cfg.debounce_ms, 50);
+        assert_eq!(cfg.max_tokens(), 512);
+        assert!(cfg.is_language_disabled("json"));
+        assert_eq!(cfg.config_issue(false), None);
     }
 }

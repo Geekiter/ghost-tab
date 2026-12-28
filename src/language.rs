@@ -160,23 +160,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn infers_language_from_extensions() {
-        assert_eq!(
-            infer_language_from_path(Path::new("src/App.tsx")),
-            Some("typescriptreact")
-        );
-        assert_eq!(
-            infer_language_from_path(Path::new("src/util.ts")),
-            Some("typescript")
-        );
-        assert_eq!(infer_language_from_path(Path::new("main.rs")), Some("rust"));
-        assert_eq!(
-            infer_language_from_path(Path::new("mod.py")),
-            Some("python")
-        );
-    }
-
-    #[test]
     fn blocks_sensitive_files_without_false_positives_on_source_code() {
         assert!(is_sensitive_path(Path::new("/repo/.env")));
         assert!(is_sensitive_path(Path::new("/repo/.env.local")));

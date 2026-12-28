@@ -62,7 +62,7 @@
 | 设置项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `provider` | `deepseek` | 补全后端（`deepseek` / `codestral` / `ollama` / `custom`） |
-| `apiKey` | *（系统钥匙串）* | 通过 Winc `winc/getSecret` 安全保存在系统钥匙串中 |
+| `deepseekApiKey` / `codestralApiKey` / `customApiKey` | *（系统钥匙串）* | 按服务商分别保存在系统钥匙串中（界面仅显示当前服务商的单一输入框；Ollama 不读取也不发送任何密钥） |
 | `baseUrl` | `""` | 自定义接口地址或非默认 Ollama 地址 |
 | `model` | `""` | 可选覆盖默认模型（`custom` 模式必填） |
 | `contextSize` | `balanced` | `compact` / `balanced` / `large` 三档上下文与最大补全长度预设 |
@@ -80,7 +80,7 @@
 
 ### 内置敏感文件保护
 
-GhostTab 在所有链路（当前编辑文件、已打开标签页、工作区内本地导入、LSP 定义读取）统一过滤敏感路径：
+GhostTab 在所有链路（当前编辑文件、已打开标签页、工作区内本地导入、LSP 定义与悬停回退——当定义位于受保护或忽略文件时直接跳过 `hover`）统一过滤敏感路径：
 
 - `.env`、`.env.*`、`*.env`、`.envrc`、`.npmrc`、`.netrc`、`.pypirc`
 - 私钥与证书（`id_rsa`、`id_ed25519`、`id_ecdsa`、`id_dsa`、`*.pem`、`*.key`、`*.p8`、`*.p12`、`*.pfx`、`*.jks`、`*.keystore`、`*.kdbx`、`*.crt`、`*.der`）

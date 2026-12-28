@@ -21,6 +21,22 @@ pub(super) enum LspServerLookup {
     Unavailable { checked_at: Instant },
 }
 
+/// Tracks paired `textDocument/typeDefinition` + `textDocument/definition` lookups for a single
+/// symbol query so `textDocument/hover` fallback is ONLY allowed after both replies complete AND
+/// neither points to a sensitive or `.ghosttabignore`-ignored file.
+#[derive(Debug, Clone)]
+pub(super) struct LspLookupBatch {
+    pub(super) sent_at: Instant,
+    document: u64,
+    revision: u64,
+    symbol: String,
+    lsp_line: u32,
+    lsp_char: u32,
+    pending_lookups: u8,
+    resolved_any: bool,
+    blocked_sensitive: bool,
+}
+
 impl Engine {
     fn has_pending_lsp_servers_query(&self, document: u64) -> bool {
         self.pending_rpc.values().any(|entry| {
@@ -74,70 +90,103 @@ impl Engine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn on_lsp_definition_response(
-        &mut self,
-        document: u64,
-        revision: u64,
-        symbol: String,
-        lsp_line: u32,
-        lsp_char: u32,
-        fallback_to_hover: bool,
-        msg: &Value,
-    ) {
+    pub(super) fn on_lsp_definition_response(&mut self, batch_id: u64, msg: &Value) {
+        let Some(mut batch) = self.lsp_batches.remove(&batch_id) else {
+            return;
+        };
+
         let lsp_res = msg
             .get("result")
             .and_then(|r| r.get("result"))
             .unwrap_or(&Value::Null);
         let locations = parse_lsp_locations(lsp_res);
-        let mut resolved_any = false;
         let lang_hint = self
             .docs
-            .get(document)
+            .get(batch.document)
             .map(|d| d.language.clone())
             .unwrap_or_else(|| "plaintext".to_owned());
 
-        for loc in locations.into_iter().take(2) {
-            if let Some(def_text) = self.context.extract_definition_from_path(
-                &loc.path,
-                loc.start_line,
-                &lang_hint,
-                &self.docs,
-            ) {
-                let display_path = format_display_path(&loc.path, self.context.workspace_root());
+        // Check every returned location against built-in and `.ghosttabignore` rules first.
+        // If any definition target is sensitive/ignored, skip it AND forbid falling back to
+        // `textDocument/hover` (whose markdown can expose literal secret values, e.g. TS `const`).
+        let mut allowed_locs = Vec::new();
+        for loc in locations {
+            if self.context.is_path_sensitive(&loc.path) {
+                batch.blocked_sensitive = true;
                 log_debug!(
-                    "lsp def resolved: {symbol} -> {display_path}:{} ({} bytes)",
-                    loc.start_line,
-                    def_text.len()
+                    "lsp def skipped (sensitive path): {} -> {}",
+                    batch.symbol,
+                    loc.path.display()
                 );
-                self.context.record_lsp_definition(LspDefinitionEntry {
-                    symbol: symbol.clone(),
-                    display_path,
-                    start_line: loc.start_line,
-                    content: def_text,
-                });
-                resolved_any = true;
+            } else {
+                allowed_locs.push(loc);
             }
         }
 
-        // If typeDefinition/definition returned nothing (e.g. external library symbol),
-        // fall back once to `textDocument/hover` for the concise type signature.
-        if !resolved_any
-            && fallback_to_hover
+        if !batch.blocked_sensitive {
+            for loc in allowed_locs.into_iter().take(2) {
+                if let Some(def_text) = self.context.extract_definition_from_path(
+                    &loc.path,
+                    loc.start_line,
+                    &lang_hint,
+                    &self.docs,
+                ) {
+                    let display_path =
+                        format_display_path(&loc.path, self.context.workspace_root());
+                    log_debug!(
+                        "lsp def resolved: {} -> {display_path}:{} ({} bytes)",
+                        batch.symbol,
+                        loc.start_line,
+                        def_text.len()
+                    );
+                    self.context.record_lsp_definition(LspDefinitionEntry {
+                        symbol: batch.symbol.clone(),
+                        display_path,
+                        start_line: loc.start_line,
+                        content: def_text,
+                    });
+                    batch.resolved_any = true;
+                }
+            }
+        }
+
+        batch.pending_lookups = batch.pending_lookups.saturating_sub(1);
+        if batch.pending_lookups > 0 {
+            self.lsp_batches.insert(batch_id, batch);
+            return;
+        }
+
+        // Only fall back to `textDocument/hover` after BOTH `typeDefinition` and `definition`
+        // have finished without resolving anything AND without hitting any sensitive/ignored file.
+        if batch.blocked_sensitive {
+            log_debug!(
+                "lsp hover fallback skipped for sensitive symbol: {}",
+                batch.symbol
+            );
+            return;
+        }
+
+        if !batch.resolved_any
+            && !self.is_doc_sensitive(batch.document)
             && self
                 .docs
-                .get(document)
-                .is_some_and(|d| d.revision == revision)
+                .get(batch.document)
+                .is_some_and(|d| d.revision == batch.revision)
         {
             let hover_id = self.alloc_id();
-            self.insert_pending_rpc(hover_id, PendingRpcRequest::LspHover { symbol });
+            self.insert_pending_rpc(
+                hover_id,
+                PendingRpcRequest::LspHover {
+                    symbol: batch.symbol,
+                },
+            );
             self.rpc.lsp_request(
                 hover_id,
-                document,
-                revision,
+                batch.document,
+                batch.revision,
                 "textDocument/hover",
                 serde_json::json!({
-                    "position": { "line": lsp_line, "character": lsp_char }
+                    "position": { "line": batch.lsp_line, "character": batch.lsp_char }
                 }),
             );
         }
@@ -205,23 +254,30 @@ impl Engine {
         };
         self.last_lsp_query = Some((document, target.symbol.clone(), target.position));
 
+        let batch_id = self.next_lsp_batch_id;
+        self.next_lsp_batch_id += 1;
+        self.lsp_batches.insert(
+            batch_id,
+            LspLookupBatch {
+                sent_at: Instant::now(),
+                document,
+                revision,
+                symbol: target.symbol,
+                lsp_line,
+                lsp_char,
+                pending_lookups: 2,
+                resolved_any: false,
+                blocked_sensitive: false,
+            },
+        );
+
         let pos_params = serde_json::json!({
             "position": { "line": lsp_line, "character": lsp_char }
         });
 
         // Query both `typeDefinition` (for variables like `book.`) and `definition` (for functions/types).
         let td_id = self.alloc_id();
-        self.insert_pending_rpc(
-            td_id,
-            PendingRpcRequest::LspDefinition {
-                document,
-                revision,
-                symbol: target.symbol.clone(),
-                lsp_line,
-                lsp_char,
-                fallback_to_hover: true,
-            },
-        );
+        self.insert_pending_rpc(td_id, PendingRpcRequest::LspDefinition { batch_id });
         self.rpc.lsp_request(
             td_id,
             document,
@@ -231,17 +287,7 @@ impl Engine {
         );
 
         let def_id = self.alloc_id();
-        self.insert_pending_rpc(
-            def_id,
-            PendingRpcRequest::LspDefinition {
-                document,
-                revision,
-                symbol: target.symbol,
-                lsp_line,
-                lsp_char,
-                fallback_to_hover: false,
-            },
-        );
+        self.insert_pending_rpc(def_id, PendingRpcRequest::LspDefinition { batch_id });
         self.rpc.lsp_request(
             def_id,
             document,

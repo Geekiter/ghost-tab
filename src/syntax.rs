@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use crate::context::bm25::strip_declaration_modifiers;
 use crate::context::collect_identifiers;
 
 fn is_indent_scoped(lang_id: &str) -> bool {
@@ -31,7 +32,7 @@ fn is_scope_header_line(trimmed: &str) -> bool {
     if is_comment_only(trimmed) {
         return false;
     }
-    let s = strip_leading_qualifiers(trimmed);
+    let s = strip_declaration_modifiers(trimmed);
     const HEADERS: &[&str] = &[
         "fn ",
         "impl ",
@@ -63,54 +64,10 @@ fn is_control_flow_header(s: &str) -> bool {
     CTRL.iter().any(|kw| s.starts_with(kw))
 }
 
-fn strip_leading_qualifiers(mut s: &str) -> &str {
-    loop {
-        s = s.trim_start();
-        if let Some(after_pub) = s.strip_prefix("pub(") {
-            if let Some((_, tail)) = after_pub.split_once(')') {
-                s = tail;
-                continue;
-            }
-        }
-        let mut stripped = false;
-        for kw in [
-            "pub ",
-            "export ",
-            "default ",
-            "declare ",
-            "abstract ",
-            "async ",
-            "unsafe ",
-            "public ",
-            "private ",
-            "protected ",
-            "internal ",
-            "static ",
-            "final ",
-            "override ",
-            "readonly ",
-        ] {
-            if let Some(tail) = s.strip_prefix(kw) {
-                s = tail;
-                stripped = true;
-                break;
-            }
-        }
-        if !stripped {
-            break;
-        }
-    }
-    s.trim_start()
-}
-
 /// Lightweight universal RootPath Context Provider:
 /// Walks upward from `cursor_line_1based` by indentation levels and extracts identifiers from
 /// enclosing function / method / impl / class / interface headers across all languages.
-pub fn extract_root_path_identifiers(
-    _lang_id: &str,
-    text: &str,
-    cursor_line_1based: usize,
-) -> HashSet<String> {
+pub fn extract_root_path_identifiers(text: &str, cursor_line_1based: usize) -> HashSet<String> {
     let mut out = HashSet::new();
     let lines: Vec<&str> = text.lines().collect();
     if lines.is_empty() {
@@ -149,7 +106,7 @@ pub fn extract_root_path_identifiers(
             if is_scope_header_line(trimmed) {
                 collect_header_span(&lines, idx, &mut out);
             }
-            if min_indent == 0 && !is_control_flow_header(strip_leading_qualifiers(trimmed)) {
+            if min_indent == 0 && !is_control_flow_header(strip_declaration_modifiers(trimmed)) {
                 break;
             }
         }
@@ -349,7 +306,7 @@ fn extract_brace_definition(lines: &[&str], start: usize, max_lines: usize) -> S
         let trimmed = line.trim();
         let (o, c) = count_braces_outside_strings(line);
         if depth == 1 && !is_comment_only(trimmed) && trimmed != "}" && trimmed != "};" {
-            let s = strip_leading_qualifiers(trimmed);
+            let s = strip_declaration_modifiers(trimmed);
             let is_sig = is_scope_header_line(trimmed)
                 || s.starts_with("const ")
                 || s.starts_with("type ")
@@ -402,15 +359,9 @@ fn count_braces_outside_strings(line: &str) -> (i32, i32) {
     (opens, closes)
 }
 
-/// Lightweight syntax-aware truncation for multi-line completions:
-/// trims trailing lines that were obviously truncated mid-construct (unclosed delimiters,
-/// unclosed strings, or dangling incomplete headers) without discarding valid completions.
-pub fn truncate_syntax_aware(
-    _lang_id: &str,
-    _prefix: &str,
-    completion: &str,
-    suffix: &str,
-) -> String {
+/// Trims trailing lines that were obviously cut mid-construct (unclosed delimiters,
+/// unclosed strings, or dangling incomplete operators/headers) on multi-line completions.
+pub fn truncate_incomplete_tail(completion: &str, suffix: &str) -> String {
     if completion.is_empty() || !completion.contains('\n') {
         return completion.to_owned();
     }
@@ -504,7 +455,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extracts_python_class_and_method_cleanly_via_ast() {
+    fn extracts_python_class_and_method_cleanly() {
         let py = "\
 class CacheManager:
     def __init__(self, max_size: int):
@@ -538,7 +489,7 @@ impl OrderEngine {
     }
 }
 ";
-        let idents = extract_root_path_identifiers("rust", rs, 9);
+        let idents = extract_root_path_identifiers(rs, 9);
         assert!(idents.contains("OrderEngine"));
         assert!(idents.contains("OrderBook"));
         assert!(idents.contains("RiskConfig"));
@@ -546,11 +497,8 @@ impl OrderEngine {
     }
 
     #[test]
-    fn truncates_incomplete_trailing_line_with_syntax_error() {
-        let prefix = "fn add(a: i32, b: i32) -> i32 {\n    ";
-        let bad_comp = "a + b\n}\nfn broken(";
-        let suffix = "\n";
-        let cleaned = truncate_syntax_aware("rust", prefix, bad_comp, suffix);
+    fn truncates_incomplete_trailing_line() {
+        let cleaned = truncate_incomplete_tail("a + b\n}\nfn broken(", "\n");
         assert_eq!(cleaned, "a + b\n}");
     }
 }

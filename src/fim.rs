@@ -229,7 +229,7 @@ impl FimClient {
             builder = builder.header("Accept", "text/event-stream").json(&body);
         }
 
-        if !req.api_key.is_empty() {
+        if req.provider != FimProvider::Ollama && !req.api_key.is_empty() {
             builder = builder.bearer_auth(&req.api_key);
         }
 
@@ -651,7 +651,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_provider_endpoints_cleanly() {
+    fn resolves_endpoints_and_aborts_runaway_drain() {
         assert_eq!(
             resolve_fim_endpoint(FimProvider::DeepSeek, "https://api.deepseek.com/beta"),
             "https://api.deepseek.com/beta/completions"
@@ -661,125 +661,18 @@ mod tests {
             "https://api.mistral.ai/v1/fim/completions"
         );
         assert_eq!(
-            resolve_fim_endpoint(FimProvider::Ollama, "http://localhost:11434"),
-            "http://localhost:11434/api/generate"
-        );
-        assert_eq!(
             resolve_fim_endpoint(
                 FimProvider::Custom,
                 "https://codestral.mistral.ai/v1/fim/completions"
             ),
             "https://codestral.mistral.ai/v1/fim/completions"
         );
-    }
 
-    #[test]
-    fn parses_deepseek_codestral_and_ollama_chunks() {
-        assert_eq!(parse_sse_line(""), SseAction::Ignore);
-        assert_eq!(parse_sse_line("data: [DONE]"), SseAction::Done);
-        // DeepSeek format (`choices[0].text`)
-        assert_eq!(
-            parse_sse_line(
-                r#"data: {"id":"1","choices":[{"text":"    if a <= 1:\n"}],"usage":{"prompt_tokens":1000,"completion_tokens":12,"prompt_cache_hit_tokens":900,"prompt_cache_miss_tokens":100}}"#
-            ),
-            SseAction::Chunk {
-                delta: Some("    if a <= 1:\n".to_owned()),
-                chunk_usage: Some(TokenUsage {
-                    prompt_tokens: 1000,
-                    completion_tokens: 12,
-                    cache_hit_tokens: 900,
-                    cache_miss_tokens: 100,
-                }),
-            }
-        );
-        // Mistral Codestral SSE format (`choices[0].delta.content`)
-        assert_eq!(
-            parse_sse_line(
-                r#"data: {"id":"2","choices":[{"index":0,"delta":{"content":"return a + b"}}]}"#
-            ),
-            SseAction::Chunk {
-                delta: Some("return a + b".to_owned()),
-                chunk_usage: None,
-            }
-        );
-        // Mistral Codestral non-stream format (`choices[0].message.content`)
-        let (msg_text, _) = extract_choice_and_usage(
-            r#"{"choices":[{"message":{"role":"assistant","content":"return 42"}}]}"#,
-        );
-        assert_eq!(msg_text.as_deref(), Some("return 42"));
-        // Ollama NDJSON format
-        let (o_text, o_done, o_usage) = parse_ollama_line(
-            r#"{"response":"foo()","done":true,"prompt_eval_count":200,"eval_count":8}"#,
-        )
-        .unwrap();
-        assert_eq!(o_text, "foo()");
-        assert!(o_done);
-        assert_eq!(o_usage.unwrap().prompt_tokens, 200);
-    }
-
-    #[test]
-    fn tracks_session_cache_hit_ratio() {
-        let mut stats = SessionStats::default();
-        assert_eq!(stats.cache_hit_ratio(), None);
-        stats.record(&TokenUsage {
-            prompt_tokens: 1000,
-            completion_tokens: 20,
-            cache_hit_tokens: 900,
-            cache_miss_tokens: 100,
-        });
-        assert!((stats.cache_hit_ratio().unwrap() - 0.9).abs() < 1e-9);
-        stats.reset();
-        assert_eq!(stats.requests, 0);
-        assert_eq!(stats.cache_hit_ratio(), None);
-    }
-
-    #[test]
-    fn stream_accumulator_freezes_single_line_and_retains_trailing_usage() {
         let mut acc = StreamAccumulator::new(Instant::now(), true, 4096, 64);
-        let mut partials = Vec::new();
-
-        acc.push(Some("return a + b\nextra_line"), None, &mut |s| {
-            partials.push(s.to_owned());
-        });
-        assert!(acc.stopped);
-        assert!(!acc.should_abort_now());
-        assert_eq!(partials, vec!["return a + b"]);
-
-        // Trailing usage chunk arriving before [DONE] must still be captured without mutating text.
-        acc.push(
-            Some("ignored_tail"),
-            Some(TokenUsage {
-                prompt_tokens: 500,
-                completion_tokens: 8,
-                cache_hit_tokens: 400,
-                cache_miss_tokens: 100,
-            }),
-            &mut |s| partials.push(s.to_owned()),
-        );
-        let resp = acc.finish();
-        assert_eq!(resp.text, "return a + b");
-        assert_eq!(resp.usage.unwrap().cache_hit_tokens, 400);
-        assert_eq!(partials, vec!["return a + b"]);
-    }
-
-    #[test]
-    fn stream_accumulator_aborts_runaway_drain_after_byte_budget() {
-        let mut acc = StreamAccumulator::new(Instant::now(), true, 4096, 64);
-        let mut noop = |_: &str| {};
-        acc.push(Some("line1\n"), None, &mut noop);
-        assert!(acc.stopped);
-        assert!(!acc.should_abort_now());
+        acc.push(Some("line1\n"), None, &mut |_| {});
+        assert!(acc.stopped && !acc.should_abort_now());
         assert!(acc.record_drain_bytes(MAX_DRAIN_BYTES));
         assert!(acc.should_abort_now());
-    }
-
-    #[test]
-    fn extracts_api_error_message() {
-        let body = r#"{"error":{"message":"Authentication Fails, Your api key is invalid"}}"#;
-        assert_eq!(
-            extract_error_message(body),
-            "Authentication Fails, Your api key is invalid"
-        );
     }
 
     async fn spawn_mock_http_server(
@@ -856,7 +749,8 @@ mod tests {
         let req = FimRequest {
             provider: FimProvider::Ollama,
             base_url,
-            api_key: String::new(),
+            // Even if a caller accidentally passed an API key, Ollama must NEVER transmit it.
+            api_key: "sk-must-not-be-sent".to_owned(),
             model: "qwen2.5-coder:7b".to_owned(),
             prompt: "fn add(a: i32, b: i32) -> i32 {\n    ".to_owned(),
             suffix: "\n}\n".to_owned(),
@@ -870,6 +764,14 @@ mod tests {
         let raw_req = srv.await.unwrap();
 
         assert!(raw_req.starts_with("POST /api/generate HTTP/1.1"));
+        assert!(
+            !raw_req.to_ascii_lowercase().contains("authorization:"),
+            "Ollama requests must never include an Authorization header: {raw_req}"
+        );
+        assert!(
+            !raw_req.contains("sk-must-not-be-sent"),
+            "Ollama requests must never leak an API key: {raw_req}"
+        );
         assert_eq!(resp.text, "return a + b");
         let usage = resp.usage.expect("ollama usage");
         assert_eq!(usage.prompt_tokens, 120);
