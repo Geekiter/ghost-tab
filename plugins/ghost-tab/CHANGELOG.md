@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1
+
+### Security & Fixes
+- **Isolated Per-Provider API Keys**: Replaced the shared `apiKey` secret with separate provider-scoped keychain entries (`deepseekApiKey`, `codestralApiKey`, `customApiKey`), showing only the active provider's single API Key input in settings. Switching providers immediately clears the previous key, cancels in-flight requests, ignores delayed replies from prior providers, and **Ollama** never reads or sends any API key.
+- **LSP Hover Protection for Ignored/Sensitive Files**: Paired `textDocument/typeDefinition` and `textDocument/definition` lookups now both finish before deciding on a `textDocument/hover` fallback; whenever any resolved definition points to a built-in sensitive or `.ghosttabignore`-ignored file, `hover` fallback is skipped so literal constant values (e.g. TypeScript `const`) cannot leak. Cached LSP definitions are also cleared on workspace changes and `.ghosttabignore` reloads.
+- **Cleanup**: Removed unused `language`/`prefix` clones from `WorkerEvent::Done`, deduplicated declaration modifier stripping, and streamlined the unit test suite.
+
 ## 0.3.0
 
 ### Highlights
