@@ -24,7 +24,7 @@ pub struct SensitiveMatcher {
     workspace_root: Option<PathBuf>,
     canonical_root: Option<PathBuf>,
     rules: Vec<IgnoreRule>,
-    cached_mtime: Option<SystemTime>,
+    cached_stamp: Option<(SystemTime, u64)>,
     loaded_once: bool,
     last_stat_at: Option<Instant>,
 }
@@ -40,13 +40,13 @@ impl SensitiveMatcher {
         self.canonical_root = root.as_deref().and_then(|r| fs::canonicalize(r).ok());
         self.workspace_root = root;
         self.rules.clear();
-        self.cached_mtime = None;
+        self.cached_stamp = None;
         self.loaded_once = false;
         self.last_stat_at = None;
         self.refresh_now();
     }
 
-    /// Re-checks `.ghosttabignore` mtime at most once per `STAT_POLL_INTERVAL`.
+    /// Re-checks `.ghosttabignore` metadata at most once per `STAT_POLL_INTERVAL`.
     /// Returns `true` if the active rule set changed.
     pub fn refresh_if_needed(&mut self) -> bool {
         if self.workspace_root.is_none() {
@@ -58,40 +58,44 @@ impl SensitiveMatcher {
         {
             return false;
         }
-        self.refresh_now()
+        self.refresh(false)
     }
 
-    /// Forces an immediate mtime check against `.ghosttabignore`.
+    /// Forces an immediate reload of `.ghosttabignore` regardless of filesystem mtime resolution.
     /// Returns `true` if the active rule set changed.
     pub fn refresh_now(&mut self) -> bool {
+        self.refresh(true)
+    }
+
+    fn refresh(&mut self, force_read: bool) -> bool {
         self.last_stat_at = Some(Instant::now());
         let Some(ref root) = self.workspace_root else {
             let changed = !self.rules.is_empty();
             self.rules.clear();
-            self.cached_mtime = None;
+            self.cached_stamp = None;
             self.loaded_once = false;
             return changed;
         };
         let ignore_path = root.join(IGNORE_FILE_NAME);
         let Ok(meta) = fs::metadata(&ignore_path) else {
-            let changed = !self.rules.is_empty() || self.cached_mtime.is_some();
+            let changed = !self.rules.is_empty() || self.cached_stamp.is_some();
             self.rules.clear();
-            self.cached_mtime = None;
+            self.cached_stamp = None;
             self.loaded_once = true;
             return changed;
         };
         if !meta.is_file() || meta.len() > MAX_IGNORE_FILE_BYTES {
             return false;
         }
-        let mtime = meta.modified().ok();
-        if self.loaded_once && self.cached_mtime == mtime {
+        let stamp = meta.modified().ok().map(|mtime| (mtime, meta.len()));
+        if !force_read && self.loaded_once && stamp.is_some() && self.cached_stamp == stamp {
             return false;
         }
         if let Ok(text) = fs::read_to_string(&ignore_path) {
             let new_rules = parse_ignore_rules(&text);
             let changed = self.loaded_once && new_rules != self.rules;
             self.rules = new_rules;
-            self.cached_mtime = mtime;
+            self.cached_stamp = stamp;
             self.loaded_once = true;
             return changed;
         }
