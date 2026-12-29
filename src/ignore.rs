@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use crate::language::is_sensitive_path;
 
@@ -24,7 +24,7 @@ pub struct SensitiveMatcher {
     workspace_root: Option<PathBuf>,
     canonical_root: Option<PathBuf>,
     rules: Vec<IgnoreRule>,
-    cached_stamp: Option<(SystemTime, u64)>,
+    cached_content: Option<String>,
     loaded_once: bool,
     last_stat_at: Option<Instant>,
 }
@@ -40,13 +40,13 @@ impl SensitiveMatcher {
         self.canonical_root = root.as_deref().and_then(|r| fs::canonicalize(r).ok());
         self.workspace_root = root;
         self.rules.clear();
-        self.cached_stamp = None;
+        self.cached_content = None;
         self.loaded_once = false;
         self.last_stat_at = None;
         self.refresh_now();
     }
 
-    /// Re-checks `.ghosttabignore` metadata at most once per `STAT_POLL_INTERVAL`.
+    /// Re-checks `.ghosttabignore` content at most once per `STAT_POLL_INTERVAL`.
     /// Returns `true` if the active rule set changed.
     pub fn refresh_if_needed(&mut self) -> bool {
         if self.workspace_root.is_none() {
@@ -58,48 +58,43 @@ impl SensitiveMatcher {
         {
             return false;
         }
-        self.refresh(false)
+        self.refresh_now()
     }
 
-    /// Forces an immediate reload of `.ghosttabignore` regardless of filesystem mtime resolution.
-    /// Returns `true` if the active rule set changed.
+    /// Re-reads `.ghosttabignore` and compares contents directly (avoiding filesystem mtime
+    /// granularity races across platforms). Returns `true` if the active rule set changed.
     pub fn refresh_now(&mut self) -> bool {
-        self.refresh(true)
-    }
-
-    fn refresh(&mut self, force_read: bool) -> bool {
         self.last_stat_at = Some(Instant::now());
         let Some(ref root) = self.workspace_root else {
             let changed = !self.rules.is_empty();
             self.rules.clear();
-            self.cached_stamp = None;
+            self.cached_content = None;
             self.loaded_once = false;
             return changed;
         };
         let ignore_path = root.join(IGNORE_FILE_NAME);
         let Ok(meta) = fs::metadata(&ignore_path) else {
-            let changed = !self.rules.is_empty() || self.cached_stamp.is_some();
+            let changed = !self.rules.is_empty();
             self.rules.clear();
-            self.cached_stamp = None;
+            self.cached_content = None;
             self.loaded_once = true;
             return changed;
         };
         if !meta.is_file() || meta.len() > MAX_IGNORE_FILE_BYTES {
             return false;
         }
-        let stamp = meta.modified().ok().map(|mtime| (mtime, meta.len()));
-        if !force_read && self.loaded_once && stamp.is_some() && self.cached_stamp == stamp {
+        let Ok(text) = fs::read_to_string(&ignore_path) else {
+            return false;
+        };
+        if self.loaded_once && self.cached_content.as_deref() == Some(text.as_str()) {
             return false;
         }
-        if let Ok(text) = fs::read_to_string(&ignore_path) {
-            let new_rules = parse_ignore_rules(&text);
-            let changed = self.loaded_once && new_rules != self.rules;
-            self.rules = new_rules;
-            self.cached_stamp = stamp;
-            self.loaded_once = true;
-            return changed;
-        }
-        false
+        let new_rules = parse_ignore_rules(&text);
+        let changed = self.loaded_once && new_rules != self.rules;
+        self.rules = new_rules;
+        self.cached_content = Some(text);
+        self.loaded_once = true;
+        changed
     }
 
     pub fn is_sensitive(&mut self, path: &Path) -> bool {
@@ -234,7 +229,7 @@ fn glob_match(pattern: &str, text: &str, path_mode: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::UNIX_EPOCH;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn make_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -273,11 +268,20 @@ src/**/private_*.rs
         assert!(!matcher.is_sensitive(&root.join("config/secrets.yaml")));
         assert!(!matcher.is_sensitive(&root.join("src/main.rs")));
 
-        // Updating `.ghosttabignore` reports `changed = true` on refresh_now.
+        // Updating `.ghosttabignore` (including same-length edits and comment-only edits)
+        // is detected accurately by content comparison without relying on mtime.
         fs::write(root.join(IGNORE_FILE_NAME), "*.secret.rs\n").unwrap();
         assert!(matcher.refresh_now());
         assert!(matcher.is_sensitive_cached(&root.join("src/token.secret.rs")));
         assert!(!matcher.is_sensitive_cached(&root.join("src/billing.internal.ts")));
+
+        fs::write(root.join(IGNORE_FILE_NAME), "*.tokens.rs\n").unwrap();
+        assert!(matcher.refresh_now());
+        assert!(matcher.is_sensitive_cached(&root.join("src/auth.tokens.rs")));
+        assert!(!matcher.is_sensitive_cached(&root.join("src/token.secret.rs")));
+
+        fs::write(root.join(IGNORE_FILE_NAME), "# comment\n*.tokens.rs\n").unwrap();
+        assert!(!matcher.refresh_now());
 
         let _ = fs::remove_dir_all(&root);
     }
