@@ -145,6 +145,7 @@ impl UiLocale {
             (Self::Zh, FimError::Unauthorized(_)) => "认证失败",
             (Self::Zh, FimError::RateLimited(_)) => "请求限流",
             (Self::Zh, FimError::HttpStatus(402, _)) => "余额不足",
+            (Self::Zh, FimError::HttpStatus(450 | 451, _)) => "内容拦截",
             (Self::Zh, FimError::HttpStatus(_, _)) => "接口错误",
             (Self::Zh, FimError::Network(_)) => "网络错误",
         }

@@ -2,16 +2,19 @@ use serde_json::Value;
 
 pub const DEEPSEEK_BETA_URL: &str = "https://api.deepseek.com/beta";
 pub const CODESTRAL_API_URL: &str = "https://api.mistral.ai/v1";
+pub const FRIDAY_API_URL: &str = "https://aigc.sankuai.com/v1/openai/native";
 pub const OLLAMA_DEFAULT_URL: &str = "http://localhost:11434";
 
 pub const DEFAULT_DEEPSEEK_MODEL: &str = "deepseek-flash";
 pub const DEFAULT_CODESTRAL_MODEL: &str = "codestral-latest";
+pub const DEFAULT_FRIDAY_MODEL: &str = "LongCat-Flash-Chat";
 pub const DEFAULT_OLLAMA_MODEL: &str = "qwen2.5-coder:7b";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FimProvider {
     DeepSeek,
     Codestral,
+    Friday,
     Ollama,
     Custom,
 }
@@ -20,6 +23,7 @@ impl FimProvider {
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "codestral" | "mistral" => Self::Codestral,
+            "friday" => Self::Friday,
             "ollama" => Self::Ollama,
             "custom" => Self::Custom,
             _ => Self::DeepSeek,
@@ -30,6 +34,7 @@ impl FimProvider {
         match self {
             Self::DeepSeek => "deepseek",
             Self::Codestral => "codestral",
+            Self::Friday => "friday",
             Self::Ollama => "ollama",
             Self::Custom => "custom",
         }
@@ -39,13 +44,14 @@ impl FimProvider {
         match self {
             Self::DeepSeek => "DeepSeek",
             Self::Codestral => "Codestral",
+            Self::Friday => "Friday",
             Self::Ollama => "Ollama",
             Self::Custom => "Custom",
         }
     }
 
     pub fn requires_api_key(self) -> bool {
-        matches!(self, Self::DeepSeek | Self::Codestral)
+        matches!(self, Self::DeepSeek | Self::Codestral | Self::Friday)
     }
 
     /// Returns the isolated Winc keychain secret key for this provider, or `None` for Ollama
@@ -54,6 +60,7 @@ impl FimProvider {
         match self {
             Self::DeepSeek => Some("deepseekApiKey"),
             Self::Codestral => Some("codestralApiKey"),
+            Self::Friday => Some("fridayApiKey"),
             Self::Custom => Some("customApiKey"),
             Self::Ollama => None,
         }
@@ -63,6 +70,7 @@ impl FimProvider {
         match self {
             Self::DeepSeek => Some(DEFAULT_DEEPSEEK_MODEL),
             Self::Codestral => Some(DEFAULT_CODESTRAL_MODEL),
+            Self::Friday => Some(DEFAULT_FRIDAY_MODEL),
             Self::Ollama => Some(DEFAULT_OLLAMA_MODEL),
             Self::Custom => None,
         }
@@ -72,6 +80,7 @@ impl FimProvider {
         match self {
             Self::DeepSeek => Some(DEEPSEEK_BETA_URL),
             Self::Codestral => Some(CODESTRAL_API_URL),
+            Self::Friday => Some(FRIDAY_API_URL),
             Self::Ollama => Some(OLLAMA_DEFAULT_URL),
             Self::Custom => None,
         }
@@ -197,6 +206,13 @@ impl PluginConfig {
         match self.provider {
             FimProvider::DeepSeek => Some(DEEPSEEK_BETA_URL),
             FimProvider::Codestral => Some(CODESTRAL_API_URL),
+            FimProvider::Friday => {
+                if self.base_url.is_empty() {
+                    Some(FRIDAY_API_URL)
+                } else {
+                    Some(&self.base_url)
+                }
+            }
             FimProvider::Ollama => {
                 if self.base_url.is_empty() {
                     Some(OLLAMA_DEFAULT_URL)
@@ -273,9 +289,28 @@ mod tests {
             Some("codestralApiKey")
         );
         assert_eq!(
+            FimProvider::Friday.api_key_secret_key(),
+            Some("fridayApiKey")
+        );
+        assert_eq!(
             FimProvider::Custom.api_key_secret_key(),
             Some("customApiKey")
         );
+        let friday = PluginConfig::from_settings(&json!({ "provider": "friday" }));
+        assert_eq!(friday.effective_base_url(), Some(FRIDAY_API_URL));
+        assert_eq!(friday.effective_model(), Some(DEFAULT_FRIDAY_MODEL));
+        assert_eq!(friday.config_issue(false), Some(ConfigIssue::MissingApiKey));
+        assert_eq!(friday.config_issue(true), None);
+        let friday_override = PluginConfig::from_settings(&json!({
+            "provider": "friday",
+            "baseUrl": "http://127.0.0.1:8787/v1/",
+            "model": "deepseek-chat"
+        }));
+        assert_eq!(
+            friday_override.effective_base_url(),
+            Some("http://127.0.0.1:8787/v1")
+        );
+        assert_eq!(friday_override.effective_model(), Some("deepseek-chat"));
         assert_eq!(FimProvider::Ollama.api_key_secret_key(), None);
         assert_eq!(
             PluginConfig::from_settings(&json!({ "provider": "ollama" })).config_issue(false),

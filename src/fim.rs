@@ -14,6 +14,9 @@ pub struct FimRequest {
     pub model: String,
     pub prompt: String,
     pub suffix: String,
+    pub language: String,
+    pub file_path: String,
+    pub session_id: Option<u64>,
     pub max_tokens: u32,
     pub single_line: bool,
     pub max_bytes: usize,
@@ -82,6 +85,7 @@ impl FimError {
             Self::Unauthorized(_) => "Auth Error",
             Self::RateLimited(_) => "Rate Limit",
             Self::HttpStatus(402, _) => "No Balance",
+            Self::HttpStatus(450 | 451, _) => "Content Blocked",
             Self::HttpStatus(_, _) => "API Error",
             Self::Network(_) => "Network Error",
         }
@@ -126,6 +130,120 @@ struct OllamaOptions<'a> {
     stop: Vec<&'a str>,
 }
 
+#[derive(Serialize)]
+struct ChatMessage {
+    role: &'static str,
+    content: String,
+}
+
+#[derive(Serialize)]
+struct ThinkingConfig {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+#[derive(Serialize)]
+struct ChatTemplateKwargs {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enable_thinking: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct FridayChatBody<'a> {
+    model: &'a str,
+    messages: Vec<ChatMessage>,
+    max_tokens: u32,
+    temperature: f32,
+    stream: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    stop: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<ThinkingConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enable_thinking: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_template_kwargs: Option<ChatTemplateKwargs>,
+}
+
+const FRIDAY_SYSTEM_PROMPT: &str = "You are a fast inline code completion engine. Complete the code directly at the cursor inside <code_before_cursor> and before <code_after_cursor>. Output ONLY the exact code snippet to insert at the cursor position. Do NOT include explanations, comments about your changes, repeated prefix/suffix code, or markdown code fences.";
+
+const FRIDAY_CHAT_TIMEOUT: Duration = Duration::from_secs(12);
+
+fn build_friday_messages(req: &FimRequest) -> Vec<ChatMessage> {
+    let mut user = String::with_capacity(req.prompt.len() + req.suffix.len() + 192);
+    if !req.file_path.is_empty() || !req.language.is_empty() {
+        user.push_str("File: ");
+        if !req.file_path.is_empty() {
+            user.push_str(&req.file_path);
+        }
+        if !req.language.is_empty() {
+            if !req.file_path.is_empty() {
+                user.push(' ');
+            }
+            user.push('(');
+            user.push_str(&req.language);
+            user.push(')');
+        }
+        user.push('\n');
+    }
+    user.push_str("<code_before_cursor>\n");
+    user.push_str(&req.prompt);
+    user.push_str("\n</code_before_cursor>\n<code_after_cursor>\n");
+    user.push_str(&req.suffix);
+    user.push_str("\n</code_after_cursor>\n");
+    user.push_str("Insert code at cursor:");
+
+    vec![
+        ChatMessage {
+            role: "system",
+            content: FRIDAY_SYSTEM_PROMPT.to_owned(),
+        },
+        ChatMessage {
+            role: "user",
+            content: user,
+        },
+    ]
+}
+
+fn friday_thinking_params(
+    model: &str,
+) -> (
+    Option<ThinkingConfig>,
+    Option<bool>,
+    Option<ChatTemplateKwargs>,
+) {
+    let m = model.to_ascii_lowercase();
+    if m.starts_with("glm-") || m.starts_with("doubao-") {
+        (Some(ThinkingConfig { kind: "disabled" }), None, None)
+    } else if m.starts_with("longcat-") {
+        (None, Some(false), None)
+    } else if m.starts_with("deepseek-v31") || m.starts_with("deepseek-v3.1") {
+        (
+            None,
+            None,
+            Some(ChatTemplateKwargs {
+                thinking: Some(false),
+                enable_thinking: None,
+            }),
+        )
+    } else if m.starts_with("qwen3") {
+        (
+            None,
+            None,
+            Some(ChatTemplateKwargs {
+                thinking: None,
+                enable_thinking: Some(false),
+            }),
+        )
+    } else {
+        (None, None, None)
+    }
+}
+
 /// Resolves the exact FIM endpoint URL for each provider.
 pub fn resolve_fim_endpoint(provider: FimProvider, base_url: &str) -> String {
     let trimmed = base_url.trim_end_matches('/');
@@ -142,6 +260,13 @@ pub fn resolve_fim_endpoint(provider: FimProvider, base_url: &str) -> String {
                 trimmed.to_owned()
             } else {
                 format!("{trimmed}/fim/completions")
+            }
+        }
+        FimProvider::Friday => {
+            if trimmed.ends_with("/chat/completions") {
+                trimmed.to_owned()
+            } else {
+                format!("{trimmed}/chat/completions")
             }
         }
         FimProvider::Ollama => {
@@ -188,7 +313,13 @@ impl FimClient {
     {
         let started = Instant::now();
         let endpoint = resolve_fim_endpoint(req.provider, &req.base_url);
-        let stop = if req.single_line {
+        let stop = if req.provider == FimProvider::Friday {
+            if req.single_line {
+                vec!["\n"]
+            } else {
+                vec!["\n\n\n", "</code_after_cursor>", "<code_after_cursor>"]
+            }
+        } else if req.single_line {
             vec!["\n"]
         } else {
             vec!["\n\n\n"]
@@ -216,6 +347,26 @@ impl FimClient {
                 },
             };
             builder = builder.json(&body);
+        } else if req.provider == FimProvider::Friday {
+            let (thinking, enable_thinking, chat_template_kwargs) =
+                friday_thinking_params(&req.model);
+            let body = FridayChatBody {
+                model: &req.model,
+                messages: build_friday_messages(req),
+                max_tokens: effective_max_tokens,
+                // Some Friday upstream vendors reject temperature == 0.0.
+                temperature: 0.1,
+                stream: true,
+                stop,
+                session_id: req.session_id,
+                thinking,
+                enable_thinking,
+                chat_template_kwargs,
+            };
+            builder = builder
+                .header("Accept", "text/event-stream")
+                .timeout(FRIDAY_CHAT_TIMEOUT)
+                .json(&body);
         } else {
             let body = OpenAiFimBody {
                 model: &req.model,
@@ -662,6 +813,20 @@ mod tests {
         );
         assert_eq!(
             resolve_fim_endpoint(
+                FimProvider::Friday,
+                "https://aigc.sankuai.com/v1/openai/native"
+            ),
+            "https://aigc.sankuai.com/v1/openai/native/chat/completions"
+        );
+        assert_eq!(
+            resolve_fim_endpoint(
+                FimProvider::Friday,
+                "https://aigc.sankuai.com/v1/openai/native/chat/completions"
+            ),
+            "https://aigc.sankuai.com/v1/openai/native/chat/completions"
+        );
+        assert_eq!(
+            resolve_fim_endpoint(
                 FimProvider::Custom,
                 "https://codestral.mistral.ai/v1/fim/completions"
             ),
@@ -714,6 +879,9 @@ mod tests {
             model: "codestral-latest".to_owned(),
             prompt: "let x = ".to_owned(),
             suffix: ";\n".to_owned(),
+            language: String::new(),
+            file_path: String::new(),
+            session_id: None,
             max_tokens: 32,
             single_line: true,
             max_bytes: 4096,
@@ -754,6 +922,9 @@ mod tests {
             model: "qwen2.5-coder:7b".to_owned(),
             prompt: "fn add(a: i32, b: i32) -> i32 {\n    ".to_owned(),
             suffix: "\n}\n".to_owned(),
+            language: String::new(),
+            file_path: String::new(),
+            session_id: None,
             max_tokens: 32,
             single_line: false,
             max_bytes: 4096,
@@ -805,6 +976,9 @@ mod tests {
                 model: "deepseek-flash".to_owned(),
                 prompt: "fn main() {".to_owned(),
                 suffix: String::new(),
+                language: String::new(),
+                file_path: String::new(),
+                session_id: None,
                 max_tokens: 16,
                 single_line: true,
                 max_bytes: 1024,
@@ -813,5 +987,98 @@ mod tests {
             let err = client.complete_streaming(&req, |_| {}).await.unwrap_err();
             assert_eq!(err, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn friday_chat_completions_sends_session_id_disables_thinking_and_streams() {
+        let sse = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/event-stream\r\n",
+            "Connection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"return a + b\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":80}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (base_url, srv) = spawn_mock_http_server(sse).await;
+        let client = FimClient::new().unwrap();
+        let req = FimRequest {
+            provider: FimProvider::Friday,
+            base_url,
+            api_key: "123456-appid".to_owned(),
+            model: "LongCat-Flash-Chat".to_owned(),
+            prompt: "fn add(a: i32, b: i32) -> i32 {\n    ".to_owned(),
+            suffix: "\n}\n".to_owned(),
+            language: "rust".to_owned(),
+            file_path: "src/lib.rs".to_owned(),
+            session_id: Some(42),
+            max_tokens: 64,
+            single_line: false,
+            max_bytes: 4096,
+            max_lines: 64,
+        };
+
+        let resp = client.complete_streaming(&req, |_| {}).await.unwrap();
+        let raw_req = srv.await.unwrap();
+
+        assert!(raw_req.starts_with("POST /chat/completions HTTP/1.1"));
+        let lower = raw_req.to_ascii_lowercase();
+        assert!(lower.contains("authorization: bearer 123456-appid"));
+        let (_, body_str) = raw_req.split_once("\r\n\r\n").expect("http body");
+        let body: Value = serde_json::from_str(body_str).expect("valid json body");
+        assert_eq!(body["model"], "LongCat-Flash-Chat");
+        assert_eq!(body["session_id"], 42);
+        assert_eq!(body["enable_thinking"], false);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert!(body["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("<code_before_cursor>"));
+        assert_eq!(resp.text, "return a + b");
+        let usage = resp.usage.expect("usage");
+        assert_eq!(usage.cache_hit_tokens, 80);
+        assert_eq!(usage.cache_miss_tokens, 20);
+    }
+
+    #[test]
+    fn friday_thinking_params_match_vendor_contracts() {
+        let (t, et, ct) = friday_thinking_params("glm-5.3-flash");
+        assert!(t.is_some() && et.is_none() && ct.is_none());
+        let (t, et, ct) = friday_thinking_params("LongCat-Flash-Chat");
+        assert!(t.is_none() && et == Some(false) && ct.is_none());
+        let (t, et, ct) = friday_thinking_params("deepseek-v31-meituan");
+        assert!(t.is_none() && et.is_none() && ct.as_ref().and_then(|c| c.thinking) == Some(false));
+        let (t, et, ct) = friday_thinking_params("qwen3-coder-480b-a35b-instruct-fp8-meituan");
+        assert!(
+            t.is_none()
+                && et.is_none()
+                && ct.as_ref().and_then(|c| c.enable_thinking) == Some(false)
+        );
+        let (t, et, ct) = friday_thinking_params("gpt-4o-mini");
+        assert!(t.is_none() && et.is_none() && ct.is_none());
+    }
+
+    #[test]
+    fn friday_safety_status_450_451_maps_cleanly() {
+        assert_eq!(
+            FimError::HttpStatus(450, "blocked".to_owned()).short_label(),
+            "Content Blocked"
+        );
+        assert_eq!(
+            FimError::HttpStatus(451, "blocked".to_owned()).short_label(),
+            "Content Blocked"
+        );
+    }
+
+    #[test]
+    fn strips_outer_markdown_fences_for_chat_models() {
+        use crate::postprocess::strip_markdown_fences;
+        assert_eq!(
+            strip_markdown_fences("```rust\nlet x = 1;\n```"),
+            "let x = 1;"
+        );
+        assert_eq!(strip_markdown_fences("```\nfoo()\n```"), "foo()");
+        assert_eq!(strip_markdown_fences("let x = 1;"), "let x = 1;");
+        assert_eq!(strip_markdown_fences("```foo bar\nbaz"), "```foo bar\nbaz");
     }
 }

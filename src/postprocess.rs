@@ -85,6 +85,32 @@ pub fn normalize_lf(text: &str) -> String {
     out
 }
 
+/// Strips an outer Markdown code fence (e.g. ```` ```rust\n...\n``` ````) returned by
+/// chat-completion models that ignore the plain-code instruction.
+pub fn strip_markdown_fences(raw: &str) -> &str {
+    let trimmed_start = raw.trim_start_matches(['\r', '\n']);
+    if !trimmed_start.starts_with("```") {
+        return raw;
+    }
+    let Some(first_nl) = trimmed_start.find('\n') else {
+        return "";
+    };
+    let header = &trimmed_start[3..first_nl];
+    // Reject inline triple backticks containing code rather than a language tag.
+    if header.trim().contains(' ') {
+        return raw;
+    }
+    let body = &trimmed_start[first_nl + 1..];
+    if let Some(end_idx) = body.rfind("\n```") {
+        let after = body[end_idx + 4..].trim();
+        if after.is_empty() {
+            return &body[..end_idx];
+        }
+    }
+    body.strip_suffix("```")
+        .map_or(body, |s| s.strip_suffix('\n').unwrap_or(s))
+}
+
 /// Cleans raw FIM output before pushing to `winc/setGhostText`.
 pub fn clean_completion(
     raw: &str,

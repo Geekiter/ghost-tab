@@ -80,12 +80,14 @@
         "options": [
           "deepseek",
           "codestral",
+          "friday",
           "ollama",
           "custom"
         ],
         "optionLabels": [
           "%setting.provider.option.deepseek%",
           "%setting.provider.option.codestral%",
+          "%setting.provider.option.friday%",
           "%setting.provider.option.ollama%",
           "%setting.provider.option.custom%"
         ]
@@ -119,6 +121,20 @@
         }
       },
       {
+        "key": "fridayApiKey",
+        "title": "%setting.apiKey.title%",
+        "description": "%setting.fridayApiKey.description%",
+        "type": "secret",
+        "placeholder": "%setting.fridayApiKey.placeholder%",
+        "when": {
+          "settings": {
+            "provider": [
+              "friday"
+            ]
+          }
+        }
+      },
+      {
         "key": "customApiKey",
         "title": "%setting.apiKey.title%",
         "description": "%setting.customApiKey.description%",
@@ -142,6 +158,7 @@
         "when": {
           "settings": {
             "provider": [
+              "friday",
               "ollama",
               "custom"
             ]

@@ -5,6 +5,7 @@ mod status;
 mod tests;
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -19,8 +20,9 @@ use crate::document::{parse_changes, DocumentStore};
 use crate::fim::{FimClient, FimError, FimRequest, FimResponse, SessionStats};
 use crate::i18n::UiLocale;
 use crate::postprocess::{
-    advance_position, clean_completion, clean_final_completion, normalize_lf, ActiveGhost,
-    CompletionCache, GhostAdvance, DEFAULT_MAX_GHOST_BYTES, DEFAULT_MAX_GHOST_LINES,
+    advance_position, clean_completion, clean_final_completion, normalize_lf,
+    strip_markdown_fences, ActiveGhost, CompletionCache, GhostAdvance, DEFAULT_MAX_GHOST_BYTES,
+    DEFAULT_MAX_GHOST_LINES,
 };
 use crate::rpc::{Position, RpcSender};
 use crate::{log_debug, log_warn};
@@ -107,6 +109,7 @@ pub enum WorkerEvent {
         position: Position,
         suffix: String,
         single_line: bool,
+        strip_fences: bool,
         raw: String,
     },
     Done {
@@ -116,6 +119,7 @@ pub enum WorkerEvent {
         position: Position,
         suffix: String,
         single_line: bool,
+        strip_fences: bool,
         cache_key: u64,
         result: Result<FimResponse, FimError>,
     },
@@ -1123,6 +1127,14 @@ impl Engine {
 
         self.cancel_in_flight();
         let seq = self.in_flight_seq;
+        let file_path = doc.display_path(self.context.workspace_root());
+        let session_id = (self.config.provider == FimProvider::Friday).then(|| {
+            let mut hasher = DefaultHasher::new();
+            file_path.hash(&mut hasher);
+            doc.id.hash(&mut hasher);
+            hasher.finish() & 0x7fff_ffff_ffff_ffff
+        });
+        let strip_fences = self.config.provider == FimProvider::Friday;
         let fim_req = FimRequest {
             provider: self.config.provider,
             base_url,
@@ -1130,6 +1142,9 @@ impl Engine {
             model: model_name,
             prompt: full_prompt,
             suffix: ctx.suffix.clone(),
+            language: doc.language.clone(),
+            file_path,
+            session_id,
             max_tokens: self.config.max_tokens(),
             single_line: ctx.single_line,
             max_bytes: self.max_ghost_bytes,
@@ -1166,6 +1181,7 @@ impl Engine {
                         position: trigger.position,
                         suffix: fim_req.suffix.clone(),
                         single_line,
+                        strip_fences,
                         raw: partial.to_owned(),
                     });
                 })
@@ -1178,6 +1194,7 @@ impl Engine {
                 position: trigger.position,
                 suffix: suffix_for_done,
                 single_line,
+                strip_fences,
                 cache_key,
                 result,
             });
@@ -1196,6 +1213,7 @@ impl Engine {
                 position,
                 suffix,
                 single_line,
+                strip_fences,
                 raw,
             } => {
                 if seq != self.in_flight_seq {
@@ -1204,8 +1222,13 @@ impl Engine {
                 if !self.is_cursor_still_at(document, revision, position) {
                     return;
                 }
+                let raw = if strip_fences {
+                    strip_markdown_fences(&raw)
+                } else {
+                    raw.as_str()
+                };
                 if let Some(cleaned) = clean_completion(
-                    &raw,
+                    raw,
                     &suffix,
                     single_line,
                     self.max_ghost_bytes,
@@ -1221,6 +1244,7 @@ impl Engine {
                 position,
                 suffix,
                 single_line,
+                strip_fences,
                 cache_key,
                 result,
             } => {
@@ -1247,8 +1271,13 @@ impl Engine {
                         }
                         self.last_error = None;
                         self.update_status();
+                        let raw = if strip_fences {
+                            strip_markdown_fences(&resp.text)
+                        } else {
+                            resp.text.as_str()
+                        };
                         if let Some(cleaned) = clean_final_completion(
-                            &resp.text,
+                            raw,
                             &suffix,
                             single_line,
                             self.max_ghost_bytes,
@@ -1278,6 +1307,12 @@ impl Engine {
                     }
                     Err(err) => {
                         let detail = err.detail();
+                        if matches!(err, FimError::HttpStatus(450 | 451, _)) {
+                            // Content-safety block (e.g. Friday 450/451): drop this completion
+                            // without pausing auto-completion for subsequent edits.
+                            log_debug!("content blocked #{seq}: {detail}");
+                            return;
+                        }
                         log_warn!("error #{seq} ({}): {detail}", err.short_label());
                         let arm_key_watch = matches!(
                             err,

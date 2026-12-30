@@ -207,6 +207,17 @@ async fn provider_switch_isolates_secrets_and_rejects_stale_replies() {
 
     h.notify(
         "winc/settingsChanged",
+        json!({ "settings": { "provider": "friday" } }),
+    );
+    let friday_req = h
+        .drain()
+        .into_iter()
+        .find(|m| m["method"] == "winc/getSecret")
+        .unwrap();
+    assert_eq!(friday_req["params"]["key"], "fridayApiKey");
+
+    h.notify(
+        "winc/settingsChanged",
         json!({ "settings": { "provider": "codestral" } }),
     );
     let codestral_req = h
@@ -243,6 +254,7 @@ async fn api_key_recovers_via_poll_status_click_and_after_401() {
         position: Position { line: 1, column: 1 },
         suffix: String::new(),
         single_line: true,
+        strip_fences: false,
         cache_key: 1,
         result: Err(FimError::Unauthorized("bad key".into())),
     });
@@ -376,6 +388,7 @@ async fn worker_lifecycle_stale_seq_empty_done_and_error_backoff() {
         position: pos,
         suffix: "\n}\n".into(),
         single_line: false,
+        strip_fences: false,
         cache_key: 1,
         result: Ok(FimResponse {
             text: "stale()".into(),
@@ -394,6 +407,7 @@ async fn worker_lifecycle_stale_seq_empty_done_and_error_backoff() {
         position: pos,
         suffix: "\n}\n".into(),
         single_line: false,
+        strip_fences: false,
         raw: "let x = 1;\n".into(),
     });
     assert!(h.engine.active_ghost.is_some());
@@ -406,6 +420,7 @@ async fn worker_lifecycle_stale_seq_empty_done_and_error_backoff() {
         position: pos,
         suffix: "let x = 1;\n}\n".into(),
         single_line: true,
+        strip_fences: false,
         cache_key: 2,
         result: Ok(FimResponse {
             text: "let x = 1;".into(),
@@ -420,6 +435,44 @@ async fn worker_lifecycle_stale_seq_empty_done_and_error_backoff() {
         .iter()
         .any(|m| m["method"] == "winc/setGhostText" && m["params"]["text"] == ""));
 
+    // Content-safety block (Friday 450/451) must not trigger cooldown or status error.
+    h.engine.handle_worker_event(WorkerEvent::Done {
+        seq: 5,
+        document: 1,
+        revision: 1,
+        position: pos,
+        suffix: String::new(),
+        single_line: true,
+        strip_fences: true,
+        cache_key: 20,
+        result: Err(FimError::HttpStatus(450, "blocked".into())),
+    });
+    assert!(h.engine.last_error.is_none());
+    assert!(h.engine.is_auto_enabled());
+
+    // Chat-completion markdown fences are stripped when strip_fences is true.
+    h.engine.handle_worker_event(WorkerEvent::Done {
+        seq: 5,
+        document: 1,
+        revision: 1,
+        position: pos,
+        suffix: String::new(),
+        single_line: true,
+        strip_fences: true,
+        cache_key: 21,
+        result: Ok(FimResponse {
+            text: "```rust\nlet y = 2;\n```".into(),
+            usage: None,
+            ttft_ms: Some(5),
+            total_ms: 10,
+        }),
+    });
+    assert_eq!(
+        h.engine.active_ghost.as_ref().map(|g| g.text.as_str()),
+        Some("let y = 2;")
+    );
+    let _ = h.drain();
+
     // Auth error suppresses auto-trigger until status click clears backoff without pausing.
     h.engine.handle_worker_event(WorkerEvent::Done {
         seq: 5,
@@ -428,6 +481,7 @@ async fn worker_lifecycle_stale_seq_empty_done_and_error_backoff() {
         position: pos,
         suffix: String::new(),
         single_line: true,
+        strip_fences: false,
         cache_key: 3,
         result: Err(FimError::Unauthorized("invalid key".into())),
     });
