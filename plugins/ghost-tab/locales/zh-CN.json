@@ -11,7 +11,7 @@
   "setting.apiKey.title": "API Key",
   "setting.deepseekApiKey.description": "独立保存在系统钥匙串中（仅用于 DeepSeek）。",
   "setting.codestralApiKey.description": "独立保存在系统钥匙串中（仅用于 Mistral Codestral）。",
-  "setting.fridayApiKey.description": "Friday AppId，独立保存在系统钥匙串中。",
+  "setting.fridayApiKey.description": "Friday AppId，独立保存在系统钥匙串中；使用本机 Magpie 等回环网关时可留空。",
   "setting.customApiKey.description": "独立保存在系统钥匙串中（仅用于自定义接口；无鉴权可留空）。",
   "setting.apiKey.placeholder": "sk-...",
   "setting.fridayApiKey.placeholder": "AppId",

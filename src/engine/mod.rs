@@ -369,7 +369,7 @@ impl Engine {
             return false;
         }
         let missing_required_key =
-            self.config.provider.requires_api_key() && self.effective_api_key().is_none();
+            self.config.requires_api_key() && self.effective_api_key().is_none();
         let auth_or_billing_error = matches!(
             self.last_error,
             Some(ErrorState {
@@ -505,7 +505,7 @@ impl Engine {
 
         let key_src = if new_key.is_some() {
             "keychain"
-        } else if !self.config.provider.requires_api_key() {
+        } else if !self.config.requires_api_key() {
             "not-required"
         } else {
             "missing"
@@ -518,13 +518,13 @@ impl Engine {
         }
         self.update_status();
 
-        if new_key.is_some() || !self.config.provider.requires_api_key() {
+        if new_key.is_some() || !self.config.requires_api_key() {
             if let Some(mut trigger) = retry_trigger {
                 trigger.deadline = Instant::now();
                 self.pending_trigger = Some(trigger);
                 self.fire_pending_trigger();
             }
-        } else if notify_if_still_missing && self.config.provider.requires_api_key() {
+        } else if notify_if_still_missing && self.config.requires_api_key() {
             let notice = self.locale.notice_config_issue(
                 ConfigIssue::MissingApiKey,
                 self.config.provider.display_name(),

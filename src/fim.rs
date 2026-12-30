@@ -162,6 +162,8 @@ struct FridayChatBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     session_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     thinking: Option<ThinkingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     enable_thinking: Option<bool>,
@@ -209,38 +211,64 @@ fn build_friday_messages(req: &FimRequest) -> Vec<ChatMessage> {
     ]
 }
 
-fn friday_thinking_params(
-    model: &str,
-) -> (
-    Option<ThinkingConfig>,
-    Option<bool>,
-    Option<ChatTemplateKwargs>,
-) {
-    let m = model.to_ascii_lowercase();
+struct FridayThinkingParams {
+    reasoning_effort: Option<&'static str>,
+    thinking: Option<ThinkingConfig>,
+    enable_thinking: Option<bool>,
+    chat_template_kwargs: Option<ChatTemplateKwargs>,
+}
+
+fn friday_thinking_params(model: &str) -> FridayThinkingParams {
+    let lower = model.to_ascii_lowercase();
+    let m = lower.strip_prefix("friday/").unwrap_or(&lower);
     if m.starts_with("glm-") || m.starts_with("doubao-") {
-        (Some(ThinkingConfig { kind: "disabled" }), None, None)
+        FridayThinkingParams {
+            reasoning_effort: None,
+            thinking: Some(ThinkingConfig { kind: "disabled" }),
+            enable_thinking: None,
+            chat_template_kwargs: None,
+        }
     } else if m.starts_with("longcat-") {
-        (None, Some(false), None)
+        FridayThinkingParams {
+            reasoning_effort: None,
+            thinking: None,
+            enable_thinking: Some(false),
+            chat_template_kwargs: None,
+        }
+    } else if m.starts_with("deepseek-v4") {
+        FridayThinkingParams {
+            reasoning_effort: Some("none"),
+            thinking: None,
+            enable_thinking: None,
+            chat_template_kwargs: None,
+        }
     } else if m.starts_with("deepseek-v31") || m.starts_with("deepseek-v3.1") {
-        (
-            None,
-            None,
-            Some(ChatTemplateKwargs {
+        FridayThinkingParams {
+            reasoning_effort: None,
+            thinking: None,
+            enable_thinking: None,
+            chat_template_kwargs: Some(ChatTemplateKwargs {
                 thinking: Some(false),
                 enable_thinking: None,
             }),
-        )
+        }
     } else if m.starts_with("qwen3") {
-        (
-            None,
-            None,
-            Some(ChatTemplateKwargs {
+        FridayThinkingParams {
+            reasoning_effort: None,
+            thinking: None,
+            enable_thinking: None,
+            chat_template_kwargs: Some(ChatTemplateKwargs {
                 thinking: None,
                 enable_thinking: Some(false),
             }),
-        )
+        }
     } else {
-        (None, None, None)
+        FridayThinkingParams {
+            reasoning_effort: None,
+            thinking: None,
+            enable_thinking: None,
+            chat_template_kwargs: None,
+        }
     }
 }
 
@@ -348,8 +376,7 @@ impl FimClient {
             };
             builder = builder.json(&body);
         } else if req.provider == FimProvider::Friday {
-            let (thinking, enable_thinking, chat_template_kwargs) =
-                friday_thinking_params(&req.model);
+            let tp = friday_thinking_params(&req.model);
             let body = FridayChatBody {
                 model: &req.model,
                 messages: build_friday_messages(req),
@@ -359,9 +386,10 @@ impl FimClient {
                 stream: true,
                 stop,
                 session_id: req.session_id,
-                thinking,
-                enable_thinking,
-                chat_template_kwargs,
+                reasoning_effort: tp.reasoning_effort,
+                thinking: tp.thinking,
+                enable_thinking: tp.enable_thinking,
+                chat_template_kwargs: tp.chat_template_kwargs,
             };
             builder = builder
                 .header("Accept", "text/event-stream")
@@ -1042,20 +1070,33 @@ mod tests {
 
     #[test]
     fn friday_thinking_params_match_vendor_contracts() {
-        let (t, et, ct) = friday_thinking_params("glm-5.3-flash");
-        assert!(t.is_some() && et.is_none() && ct.is_none());
-        let (t, et, ct) = friday_thinking_params("LongCat-Flash-Chat");
-        assert!(t.is_none() && et == Some(false) && ct.is_none());
-        let (t, et, ct) = friday_thinking_params("deepseek-v31-meituan");
-        assert!(t.is_none() && et.is_none() && ct.as_ref().and_then(|c| c.thinking) == Some(false));
-        let (t, et, ct) = friday_thinking_params("qwen3-coder-480b-a35b-instruct-fp8-meituan");
+        let p = friday_thinking_params("glm-5.3-flash");
         assert!(
-            t.is_none()
-                && et.is_none()
-                && ct.as_ref().and_then(|c| c.enable_thinking) == Some(false)
+            p.thinking.is_some() && p.enable_thinking.is_none() && p.reasoning_effort.is_none()
         );
-        let (t, et, ct) = friday_thinking_params("gpt-4o-mini");
-        assert!(t.is_none() && et.is_none() && ct.is_none());
+        let p = friday_thinking_params("friday/GLM-5.3");
+        assert!(p.thinking.is_some());
+        let p = friday_thinking_params("LongCat-Flash-Chat");
+        assert!(p.thinking.is_none() && p.enable_thinking == Some(false));
+        let p = friday_thinking_params("friday/deepseek-v4-flash");
+        assert_eq!(p.reasoning_effort, Some("none"));
+        assert!(p.thinking.is_none() && p.enable_thinking.is_none());
+        let p = friday_thinking_params("deepseek-v31-meituan");
+        assert!(p.chat_template_kwargs.as_ref().and_then(|c| c.thinking) == Some(false));
+        let p = friday_thinking_params("qwen3-coder-480b-a35b-instruct-fp8-meituan");
+        assert!(
+            p.chat_template_kwargs
+                .as_ref()
+                .and_then(|c| c.enable_thinking)
+                == Some(false)
+        );
+        let p = friday_thinking_params("gpt-4o-mini");
+        assert!(
+            p.reasoning_effort.is_none()
+                && p.thinking.is_none()
+                && p.enable_thinking.is_none()
+                && p.chat_template_kwargs.is_none()
+        );
     }
 
     #[test]

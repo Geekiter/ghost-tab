@@ -11,7 +11,7 @@
   "setting.apiKey.title": "API Key",
   "setting.deepseekApiKey.description": "Stored separately in your system keychain for DeepSeek.",
   "setting.codestralApiKey.description": "Stored separately in your system keychain for Mistral Codestral.",
-  "setting.fridayApiKey.description": "Friday AppId stored separately in your system keychain.",
+  "setting.fridayApiKey.description": "Friday AppId stored separately in your system keychain. Optional when using a local loopback gateway such as Magpie.",
   "setting.customApiKey.description": "Stored separately in your system keychain for Custom Endpoint. Optional if unauthenticated.",
   "setting.apiKey.placeholder": "sk-...",
   "setting.fridayApiKey.placeholder": "AppId",

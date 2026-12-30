@@ -233,6 +233,30 @@ impl PluginConfig {
         }
     }
 
+    /// Returns whether the active configuration requires an API key.
+    /// Friday accepts unauthenticated requests when pointed at a loopback gateway (e.g. Magpie).
+    pub fn requires_api_key(&self) -> bool {
+        self.provider.requires_api_key()
+            && !(self.provider == FimProvider::Friday && self.is_loopback_base_url())
+    }
+
+    /// Returns `true` when `base_url` explicitly targets a local loopback host.
+    pub fn is_loopback_base_url(&self) -> bool {
+        let Some(rest) = self
+            .base_url
+            .strip_prefix("http://")
+            .or_else(|| self.base_url.strip_prefix("https://"))
+        else {
+            return false;
+        };
+        let host_port = rest.split('/').next().unwrap_or("");
+        if let Some(after_bracket) = host_port.strip_prefix("[::1]") {
+            return after_bracket.is_empty() || after_bracket.starts_with(':');
+        }
+        let host = host_port.split(':').next().unwrap_or("");
+        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+    }
+
     /// Validates required provider settings before any network request can be issued.
     pub fn config_issue(&self, has_api_key: bool) -> Option<ConfigIssue> {
         if self.effective_base_url().is_none() {
@@ -241,7 +265,7 @@ impl PluginConfig {
         if self.effective_model().is_none() {
             return Some(ConfigIssue::MissingModel);
         }
-        if self.provider.requires_api_key() && !has_api_key {
+        if self.requires_api_key() && !has_api_key {
             return Some(ConfigIssue::MissingApiKey);
         }
         None
@@ -311,6 +335,17 @@ mod tests {
             Some("http://127.0.0.1:8787/v1")
         );
         assert_eq!(friday_override.effective_model(), Some("deepseek-chat"));
+        assert!(friday_override.is_loopback_base_url());
+        assert_eq!(friday_override.config_issue(false), None);
+        let friday_evil = PluginConfig::from_settings(&json!({
+            "provider": "friday",
+            "baseUrl": "http://127.0.0.1.evil.com/v1"
+        }));
+        assert!(!friday_evil.is_loopback_base_url());
+        assert_eq!(
+            friday_evil.config_issue(false),
+            Some(ConfigIssue::MissingApiKey)
+        );
         assert_eq!(FimProvider::Ollama.api_key_secret_key(), None);
         assert_eq!(
             PluginConfig::from_settings(&json!({ "provider": "ollama" })).config_issue(false),
